@@ -33,17 +33,17 @@ class DependencyInstallerTest {
     }
 
     @Test
-    fun commandsUseTheBundledNodeAndVerifiedCacheWithOnlyTheOfficialRegistry() = withRoot { root ->
+    fun commandsUseTheBundledNodeAndVerifiedCacheAcrossApprovedRegistries() = withRoot { root ->
         val node = File(root, "native/node")
         val npm = File(root, "npm cli.js")
         val instance = File(root, "Instance With Spaces")
         val cache = File(root, "shared cache")
-        assertEquals(listOf("https://registry.npmjs.org"), DependencyInstaller.REGISTRIES)
+        assertEquals(listOf("https://registry.npmmirror.com", "https://registry.npmjs.org"), DependencyInstaller.REGISTRIES)
         for (registry in DependencyInstaller.REGISTRIES) {
             for (subcommand in DependencyInstaller.SUBCOMMANDS) {
                 val command = DependencyInstaller.command(node, npm, instance, cache, registry, subcommand)
                 assertEquals(node.absolutePath, command[0])
-                assertEquals("--max-old-space-size=512", command[1])
+                assertEquals("--max-old-space-size=1024", command[1])
                 assertEquals(npm.absolutePath, command[2])
                 assertEquals(subcommand, command[3])
                 for (flag in listOf("--omit=dev", "--no-audit", "--no-fund", "--prefer-offline", "--bin-links=false",
@@ -146,7 +146,7 @@ class DependencyInstallerTest {
 
     @Test
     fun commandRejectsUnapprovedRegistries() = withRoot { root ->
-        for (registry in listOf("http://unknown.test", "https://registry.npmmirror.com", "http://registry.npmjs.org")) {
+        for (registry in listOf("http://unknown.test", "http://registry.npmmirror.com", "http://registry.npmjs.org")) {
             assertThrows(IllegalArgumentException::class.java) {
                 DependencyInstaller.command(File(root, "node"), File(root, "npm"), root, File(root, "cache"), registry)
             }
@@ -309,20 +309,31 @@ class DependencyInstallerTest {
     }
 
     @Test
-    fun networkAndDiskFailuresDoNotStartASecondWriter() = withInstallerPaths { paths, directory ->
+    fun networkFailuresFallBackToOfficialRegistryWhileDiskErrorsStopImmediately() = withInstallerPaths { paths, directory ->
         for (code in listOf("ETIMEDOUT", "ENOSPC", "EACCES", "EINTEGRITY")) {
             var launches = 0
+            val registriesUsed = mutableListOf<String>()
             val logs = mutableListOf<String>()
             OperationCoordinator().use { operations ->
                 ProcessSupervisor(operations).use { supervisor ->
                     val installer = DependencyInstaller(paths, operations, supervisor, logs::add,
-                        startProcess = {
+                        startProcess = { builder ->
                             launches++
+                            val cmd = builder.command()
+                            registriesUsed.add(cmd[cmd.indexOf("--registry") + 1])
                             CompletedNpmProcess("npm error code $code\n", 1) {}
                         })
                     assertFalse(installer.install(directory, operations.begin("fixture")))
-                    assertEquals(code, 1, launches)
-                    assertEquals(code == "ETIMEDOUT", logs.last().contains("Official npm registry"))
+                    val expectedLaunches = if (code == "ETIMEDOUT") 2 else 1
+                    assertEquals(code, expectedLaunches, launches)
+                    if (code == "ETIMEDOUT") {
+                        assertEquals(listOf("https://registry.npmmirror.com", "https://registry.npmjs.org"), registriesUsed)
+                        assertTrue(logs.last().contains("npm registry request failed"))
+                        assertTrue(installer.lastFailureReason?.contains("ETIMEDOUT") == true)
+                    } else {
+                        assertEquals(listOf("https://registry.npmmirror.com"), registriesUsed)
+                        assertTrue(installer.lastFailureReason?.contains(code) == true)
+                    }
                 }
             }
         }

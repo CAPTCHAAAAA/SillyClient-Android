@@ -99,12 +99,25 @@ class TavernStaticGateway(
             val localFile = resolveLocalFile(serverDir, rawPath) ?: return null
 
             val extension = localFile.extension.lowercase()
+            val isUserDataFile = runCatching {
+                val dataRoot = File(serverDir, "data").canonicalFile
+                localFile.canonicalFile.toPath().startsWith(dataRoot.toPath())
+            }.getOrDefault(false)
+            // 用户数据下的 JSON（如插件设置/记录/世界书等）绝不走静态强缓存，交由 Node.js 返回最新内容。
+            if (isUserDataFile && extension == "json") {
+                return null
+            }
+
             val mimeType = MIME_MAP[extension] ?: "application/octet-stream"
             val encoding = if (mimeType.startsWith("text/") || mimeType == "application/javascript" || mimeType == "application/json") "UTF-8" else null
 
             val headers = mutableMapOf(
                 "Access-Control-Allow-Origin" to "*",
-                "Cache-Control" to if (extension == "html") "no-cache" else "public, max-age=86400"
+                "Cache-Control" to if (extension == "html" || extension == "json" || isUserDataFile) {
+                    "no-cache, no-store, must-revalidate"
+                } else {
+                    "public, max-age=86400"
+                }
             )
 
             WebResourceResponse(

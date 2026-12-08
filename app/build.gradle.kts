@@ -13,8 +13,8 @@ android {
         applicationId = "com.sillyclient"
         minSdk = 26
         targetSdk = 37
-        versionCode = 80
-        versionName = "1.15.4"
+        versionCode = 81
+        versionName = "1.15.5"
     }
 
     buildTypes {

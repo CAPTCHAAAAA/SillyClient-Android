@@ -136,4 +136,7 @@ data class RuntimePaths(
     fun launchDirectoryFor(instanceId: String, requestedPath: String? = null, installPathMode: String = "exact", displayName: String? = null,
         forCreation: Boolean = false): File =
         installLocations.resolve(instanceId, requestedPath, installPathMode, displayName, forCreation)
+
+    fun removalTargetFor(instanceId: String, requestedPath: String? = null): InstallLocationRegistry.RemovalTarget =
+        installLocations.resolveForRemoval(instanceId, requestedPath)
 }

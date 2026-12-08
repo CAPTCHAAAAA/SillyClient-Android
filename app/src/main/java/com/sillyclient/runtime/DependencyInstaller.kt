@@ -16,8 +16,13 @@ class DependencyInstaller(
     private val nanoTime: () -> Long = System::nanoTime,
     private val startProcess: (ProcessBuilder) -> Process = { it.start() }
 ) {
+    @Volatile
+    var lastFailureReason: String? = null
+        private set
+
     fun install(directory: File, operation: OperationCoordinator.Operation): Boolean {
         operations.ensureCurrent(operation)
+        lastFailureReason = null
         val npm = File(paths.usrDir, "lib/node_modules/npm/bin/npm-cli.js")
         check(npm.isFile) { "Bundled npm is unavailable" }
         val cache = File(paths.tarvenHome, "npm-cache").apply { mkdirs() }
@@ -31,92 +36,111 @@ class DependencyInstaller(
         val heartbeat = Executors.newSingleThreadScheduledExecutor {
             Thread(it, "SillyClient-npm-diagnostics").apply { isDaemon = true }
         }
-        val registry = REGISTRIES.single()
-        var subcommand = preferredSubcommand(directory)
         try {
-            while (true) {
-                operations.ensureCurrent(operation)
-                val remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadline - nanoTime())
-                if (remainingMillis <= 0) {
-                    log("[ERR] Dependency installation exhausted its total time budget; see npm-install.log")
-                    return false
-                }
-                val diagnostics = NpmDiagnostics(1, diagnostic, onWaiting = { elapsed, idle ->
-                    log("[npm] 正在安装依赖，已用时 ${elapsed / 1000} 秒；最近 ${idle / 1000} 秒暂无新输出，请保持应用在前台")
-                }, nanoTime = nanoTime)
-                diagnostics.start()
-                log("[npm] Running $subcommand with $registry (verified cache preferred)")
-                val builder = ProcessBuilder(command(paths.nodeBin, npm, directory, cache, registry, subcommand))
-                    .directory(directory).redirectErrorStream(true)
-                builder.environment().apply {
-                    put("LD_LIBRARY_PATH", "${paths.usrLibDir.absolutePath}:${paths.nativeLibDir.absolutePath}")
-                    put("PATH", "${bin.absolutePath}:/system/bin")
-                    put("HOME", paths.tarvenHome.absolutePath)
-                    put("TMPDIR", temp.absolutePath)
-                    put("NODE_COMPILE_CACHE", compileCache.absolutePath)
-                    put("npm_config_cache", cache.absolutePath)
-                    put("npm_config_script_shell", "/system/bin/sh")
-                }
-                val process = operations.commit(operation) {
-                    supervisor.track(startProcess(builder), operation.instanceId, operation)
-                }
-                val pulse = heartbeat.scheduleAtFixedRate({
-                    if (operations.isCurrent(operation)) diagnostics.heartbeat()
-                }, 15, 15, TimeUnit.SECONDS)
-                var lastLog = 0L
-                val failure = NpmFailure()
-                val result = try {
-                    supervisor.waitFor(process, remainingMillis) { line ->
-                        if (operations.isCurrent(operation)) {
-                            LogService.append(installLog, line)
-                            diagnostics.accept(line)
-                            failure.accept(line)
-                            val now = nanoTime()
-                            if (!isDiagnosticLine(line) &&
-                                (now - lastLog >= 250_000_000 || line.contains("npm error", ignoreCase = true))) {
-                                lastLog = now
-                                log("[npm] ${line.take(240)}")
+            for ((index, registry) in REGISTRIES.withIndex()) {
+                var subcommand = preferredSubcommand(directory)
+                while (true) {
+                    operations.ensureCurrent(operation)
+                    val remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadline - nanoTime())
+                    if (remainingMillis <= 0) {
+                        val reason = "依赖安装总超时（已超过 10 分钟），请保持应用在前台并检查网络后重试"
+                        lastFailureReason = reason
+                        log("[ERR] Dependency installation exhausted its total time budget; see npm-install.log")
+                        return false
+                    }
+                    val diagnostics = NpmDiagnostics(index + 1, diagnostic, onWaiting = { elapsed, idle ->
+                        log("[npm] 正在安装依赖，已用时 ${elapsed / 1000} 秒；最近 ${idle / 1000} 秒暂无新输出，请保持应用在前台")
+                    }, nanoTime = nanoTime)
+                    diagnostics.start()
+                    log("[npm] Running $subcommand with $registry (verified cache preferred)")
+                    val builder = ProcessBuilder(command(paths.nodeBin, npm, directory, cache, registry, subcommand))
+                        .directory(directory).redirectErrorStream(true)
+                    builder.environment().apply {
+                        put("LD_LIBRARY_PATH", "${paths.usrLibDir.absolutePath}:${paths.nativeLibDir.absolutePath}")
+                        put("PATH", "${bin.absolutePath}:/system/bin")
+                        put("HOME", paths.tarvenHome.absolutePath)
+                        put("TMPDIR", temp.absolutePath)
+                        put("NODE_COMPILE_CACHE", compileCache.absolutePath)
+                        put("npm_config_cache", cache.absolutePath)
+                        put("npm_config_script_shell", "/system/bin/sh")
+                    }
+                    val process = operations.commit(operation) {
+                        supervisor.track(startProcess(builder), operation.instanceId, operation)
+                    }
+                    val pulse = heartbeat.scheduleAtFixedRate({
+                        if (operations.isCurrent(operation)) diagnostics.heartbeat()
+                    }, 15, 15, TimeUnit.SECONDS)
+                    var lastLog = 0L
+                    val failure = NpmFailure()
+                    val result = try {
+                        supervisor.waitFor(process, remainingMillis) { line ->
+                            if (operations.isCurrent(operation)) {
+                                LogService.append(installLog, line)
+                                diagnostics.accept(line)
+                                failure.accept(line)
+                                val now = nanoTime()
+                                if (!isDiagnosticLine(line) &&
+                                    (now - lastLog >= 250_000_000 || line.contains("npm error", ignoreCase = true))) {
+                                    lastLog = now
+                                    log("[npm] ${line.take(240)}")
+                                }
                             }
                         }
+                    } catch (error: Exception) {
+                        diagnostics.finish(ProcessSupervisor.Result(null, false),
+                            error is CancellationException || error is InterruptedException || !operations.isCurrent(operation))
+                        try { supervisor.stopAndWait(process) } catch (stopError: Exception) { error.addSuppressed(stopError) }
+                        throw error
+                    } finally {
+                        pulse.cancel(false)
                     }
-                } catch (error: Exception) {
-                    diagnostics.finish(ProcessSupervisor.Result(null, false),
-                        error is CancellationException || error is InterruptedException || !operations.isCurrent(operation))
-                    try { supervisor.stopAndWait(process) } catch (stopError: Exception) { error.addSuppressed(stopError) }
-                    throw error
-                } finally {
-                    pulse.cancel(false)
-                }
-                try {
-                    if (result.timedOut) supervisor.stopAndWait(process)
-                } finally {
-                    diagnostics.finish(result, !operations.isCurrent(operation))
-                }
-                operations.ensureCurrent(operation)
-                if (result.timedOut) {
-                    // A total deadline cannot distinguish a slow filesystem from a stalled network.
-                    log("[ERR] Dependency installation timed out; see npm-install.log")
+                    try {
+                        if (result.timedOut) supervisor.stopAndWait(process)
+                    } finally {
+                        diagnostics.finish(result, !operations.isCurrent(operation))
+                    }
+                    operations.ensureCurrent(operation)
+                    if (result.timedOut) {
+                        val reason = "依赖安装超时（源：$registry），请检查网络或切换网络后重试"
+                        lastFailureReason = reason
+                        log("[ERR] Dependency installation timed out; see npm-install.log")
+                        return false
+                    }
+                    if (result.exitCode == 0 && hasRequiredPackages(directory)) {
+                        log("[OK] Dependencies installed and checked")
+                        return true
+                    }
+                    if (failure.shouldUseInstall(subcommand, result)) {
+                        // A lock out of sync with package.json rejects ci locally; install can resolve it.
+                        log("[npm] Package manifest and lock are out of sync; resolving with install")
+                        subcommand = "install"
+                        continue
+                    }
+                    if (failure.networkFailure && index + 1 < REGISTRIES.size) {
+                        log("[npm] Registry $registry network failure (${failure.lastErrorCode ?: "NETWORK"}); falling back to ${REGISTRIES[index + 1]} (cache preserved)")
+                        break
+                    }
+                    val detail = failure.lastErrorCode?.let { " ($it)" } ?: ""
+                    val reason = when {
+                        failure.networkFailure ->
+                            "依赖下载网络失败$detail，已尝试镜像源与官方 npm 源；请检查网络或代理后重试（已下载缓存已保留）"
+                        result.exitCode == 0 ->
+                            "npm 已完成但实例关键依赖仍缺失（${diagnoseRequiredPackages(directory)}）"
+                        else ->
+                            "npm 依赖安装失败（退出码 ${result.exitCode}$detail），请检查存储空间或查看 npm-install.log"
+                    }
+                    lastFailureReason = reason
+                    log(if (failure.networkFailure) {
+                        "[ERR] npm registry request failed across configured registries$detail; check network/proxy and retry. Verified cache is retained"
+                    } else if (result.exitCode == 0) {
+                        "[ERR] npm finished but required instance dependencies are missing; see npm-install.log"
+                    } else {
+                        "[ERR] Dependency installation failed (exit ${result.exitCode}$detail); see npm-install.log"
+                    })
                     return false
                 }
-                if (result.exitCode == 0 && hasRequiredPackages(directory)) {
-                    log("[OK] Dependencies installed and checked")
-                    return true
-                }
-                if (failure.shouldUseInstall(subcommand, result)) {
-                    // A lock out of sync with package.json rejects ci locally; install can resolve it.
-                    log("[npm] Package manifest and lock are out of sync; resolving with install")
-                    subcommand = "install"
-                    continue
-                }
-                log(if (failure.networkFailure) {
-                    "[ERR] Official npm registry request failed after bounded retries; check network/proxy and retry. Verified cache is retained"
-                } else if (result.exitCode == 0) {
-                    "[ERR] npm finished but required instance dependencies are missing; see npm-install.log"
-                } else {
-                    "[ERR] Dependency installation failed (exit ${result.exitCode}); see npm-install.log"
-                })
-                return false
             }
+            return false
         } finally {
             heartbeat.shutdownNow()
         }
@@ -124,7 +148,9 @@ class DependencyInstaller(
 
     companion object {
         internal const val INSTALL_TIMEOUT_MILLIS = 600_000L
-        internal val REGISTRIES = listOf("https://registry.npmjs.org")
+        // 统一 Windows 与 Android 源策略：优先国内镜像，仅在明确网络失败时自动回退官方 npm 源；
+        // 共享缓存与 package-lock.json 官方 SRI 校验保证断点续传与包完整性。
+        internal val REGISTRIES = listOf("https://registry.npmmirror.com", "https://registry.npmjs.org")
         internal val SUBCOMMANDS = setOf("install", "ci")
         private val NETWORK_ERROR = Regex(
             "^npm (?:error|ERR!) code (?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|" +
@@ -142,7 +168,7 @@ class DependencyInstaller(
         ): List<String> {
             require(registry in REGISTRIES) { "Unknown dependency registry" }
             require(subcommand in SUBCOMMANDS) { "Unknown dependency subcommand" }
-            return listOf(node.absolutePath, "--max-old-space-size=512", npm.absolutePath,
+            return listOf(node.absolutePath, "--max-old-space-size=1024", npm.absolutePath,
                 subcommand, "--omit=dev", "--no-audit", "--no-fund", "--prefer-offline", "--bin-links=false",
                 "--timing", "--loglevel=http",
                 "--fetch-retries=2", "--fetch-timeout=20000", "--fetch-retry-mintimeout=1000",
@@ -233,6 +259,8 @@ class DependencyInstaller(
 internal class NpmFailure {
     var networkFailure = false
         private set
+    var lastErrorCode: String? = null
+        private set
     private var usageError = false
     private var lockMismatch = false
 
@@ -240,6 +268,12 @@ internal class NpmFailure {
     fun accept(line: String) {
         if (DependencyInstaller.isNetworkFailure(line)) networkFailure = true
         val message = ERROR_LINE.matchEntire(line.trim())?.groupValues?.get(1) ?: return
+        if (message.startsWith("code ", ignoreCase = true)) {
+            val code = message.substring(5).trim()
+            if (code.matches(Regex("[A-Za-z0-9_.-]{1,40}"))) {
+                lastErrorCode = code
+            }
+        }
         if (message.equals("code EUSAGE", ignoreCase = true)) usageError = true
         if (message.startsWith("`npm ci` can only install packages when your package.json") &&
             message.contains("are in sync")) lockMismatch = true

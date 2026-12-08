@@ -120,7 +120,8 @@ class TarvenEnvPlugin : Plugin() {
                 ipv6 = configObj.optBoolean("ipv6", false),
                 dnsIpv6 = configObj.optBoolean("dnsIpv6", false),
                 heartbeat = configObj.optInt("heartbeat", 0),
-                keepAlive = configObj.optBoolean("keepAlive", false)
+                keepAlive = configObj.optBoolean("keepAlive", false),
+                maxOldSpaceSizeMb = configObj.optInt("maxOldSpaceSizeMb", 0)
             )
         } else {
             MainActivity.InstanceConfig(
@@ -129,7 +130,8 @@ class TarvenEnvPlugin : Plugin() {
                 ipv6 = call.data.optBoolean("ipv6", false),
                 dnsIpv6 = call.data.optBoolean("dnsIpv6", false),
                 heartbeat = call.data.optInt("heartbeat", 0),
-                keepAlive = call.data.optBoolean("keepAlive", false)
+                keepAlive = call.data.optBoolean("keepAlive", false),
+                maxOldSpaceSizeMb = call.data.optInt("maxOldSpaceSizeMb", 0)
             )
         }
         val urlArg = if (zipballUrl.isEmpty()) null else zipballUrl
@@ -868,8 +870,14 @@ class TarvenEnvPlugin : Plugin() {
     @PluginMethod
     fun reloadTavern(call: PluginCall) {
         val act = activity as? MainActivity ?: run { call.reject("Not MainActivity"); return }
-        act.runOnUiThread { act.reloadTavern() }
-        call.resolve()
+        val ignoreCache = call.data.optBoolean("ignoreCache", false)
+        act.runOnUiThread {
+            if (act.reloadTavern(ignoreCache)) {
+                call.resolve()
+            } else {
+                call.reject("当前没有已打开的酒馆页面")
+            }
+        }
     }
 
     @PluginMethod

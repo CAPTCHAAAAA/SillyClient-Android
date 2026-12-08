@@ -14,6 +14,7 @@ class InstanceInstaller(
     private val installLocations: InstallLocationRegistry? = null,
     private val dependenciesComplete: (File) -> Boolean = { File(it, "node_modules").isDirectory },
     private val dependenciesDiagnosis: (File) -> String = { "node_modules 缺失或依赖不完整" },
+    private val dependencyFailureReason: () -> String? = { null },
     private val removeStaging: (File, File, File, () -> Unit) -> Boolean = { directory, root, _, verify ->
         verify()
         ManagedFiles.deleteDirectory(directory, root)
@@ -176,7 +177,10 @@ class InstanceInstaller(
         }
         // Failed or cancelled npm may leave a partial node_modules directory; retry while marked.
         val installed = installDependencies(directory)
-        check(installed) { "依赖安装被拒绝；实例数据已保留" }
+        check(installed) {
+            val reason = dependencyFailureReason()?.trim()?.takeIf { it.isNotEmpty() }
+            if (reason != null) "$reason；实例数据已保留" else "依赖安装失败，请检查网络或日志后重试；实例数据已保留"
+        }
         check(ManagedFiles.isWithin(dependencies, directory)) { "依赖目录逃逸实例范围；实例数据已保留" }
         if (!dependenciesComplete(directory)) {
             throw IllegalStateException(

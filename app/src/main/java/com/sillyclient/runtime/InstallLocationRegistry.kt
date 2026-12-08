@@ -266,6 +266,55 @@ class InstallLocationRegistry(
             target
         }
 
+    /**
+     * Removal target resolution (Issue #23):
+     * Never applies creation-only empty-directory rejection to a card being deleted.
+     * Returns the directory plus whether physical deletion is authorized (registered instance,
+     * default/legacy instance dir, or clearly SillyClient/SillyTavern-owned partial install).
+     * Unregistered non-empty user directories with no instance markers are preserved untouched
+     * so deleting a broken card never wipes unrelated user files.
+     */
+    data class RemovalTarget(val directory: File, val canDeleteFiles: Boolean)
+
+    fun resolveForRemoval(instanceId: String, requestedPath: String? = null): RemovalTarget =
+        synchronized(lock) {
+            val id = normalizeInstanceId(instanceId)
+            val state = read()
+            val recorded = state.locations[id]
+            if (recorded != null) {
+                validateIdentity(recorded)
+                return@synchronized RemovalTarget(recorded.directory, canDeleteFiles = true)
+            }
+            val requested = requestedPath?.trim()?.takeIf { it.isNotEmpty() }?.let { File(it) }
+            val rawTarget = requested ?: run {
+                val existingDefault = File(serversRoot, id).takeIf { exists(it) }
+                val legacy = legacyServersRoot?.let { File(it, id) }.takeIf { it != null && exists(it) }
+                existingDefault ?: legacy ?: File(serversRoot, id)
+            }
+            allowedRootFor(rawTarget)
+            val target = normalized(rawTarget)
+            requireCorePathsSafe(target)
+            // Never delete a directory that overlaps with another registered instance or an approved root itself.
+            val isApprovedRoot = allowedRoots.any { normalized(it).canonicalFile == target.canonicalFile }
+            val overlapsRegistered = state.locations.values.any { other ->
+                overlaps(target, other.directory) || other.retainedDirectories.any { overlaps(target, it) }
+            }
+            if (isApprovedRoot || overlapsRegistered) {
+                return@synchronized RemovalTarget(target, canDeleteFiles = false)
+            }
+            if (!exists(target)) {
+                return@synchronized RemovalTarget(target, canDeleteFiles = true)
+            }
+            val isDefaultOrLegacy = target.canonicalFile == File(serversRoot, id).canonicalFile ||
+                (legacyServersRoot != null && target.canonicalFile == File(legacyServersRoot, id).canonicalFile)
+            val hasOwnershipMarker = File(target, ".sc-identity").isFile ||
+                File(target, "server.js").isFile ||
+                File(target, InstanceRemoval.REMOVAL_MARKER).isFile ||
+                File(target, InstanceInstaller.DEPENDENCY_MARKER).isFile ||
+                (target.isDirectory && target.listFiles()?.isEmpty() == true)
+            RemovalTarget(target, canDeleteFiles = isDefaultOrLegacy || hasOwnershipMarker)
+        }
+
     fun allowedRootFor(directory: File): File {
         require(directory.isAbsolute) {
             "Installation destinations must be absolute paths"

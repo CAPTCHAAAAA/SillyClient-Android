@@ -32,7 +32,8 @@ object StartupReadinessPolicy {
         processAlive: Boolean,
         lastFailure: TavernReadiness.Failure?,
         lastStatus: Int?,
-        silentSeconds: Long
+        silentSeconds: Long,
+        lastLogTail: String? = null
     ): String {
         val state = if (processAlive) "进程存活" else "进程已退出"
         val probePart = when {
@@ -40,6 +41,21 @@ object StartupReadinessPolicy {
             lastStatus != null -> "${lastFailure.name}($lastStatus)"
             else -> lastFailure.name
         }
-        return "酒馆启动超时（已等待 ${elapsedSeconds.coerceAtLeast(0)}s，$state，探活：$probePart，静默 ${silentSeconds.coerceAtLeast(0)}s），请检查实例日志"
+        val tailPart = sanitizeLogTail(lastLogTail)?.let { "；最近输出：$it" } ?: ""
+        return "酒馆启动超时（已等待 ${elapsedSeconds.coerceAtLeast(0)}s，$state，探活：$probePart，静默 ${silentSeconds.coerceAtLeast(0)}s$tailPart），请检查实例日志"
+    }
+
+    internal fun sanitizeLogTail(raw: String?): String? {
+        val cleaned = raw?.lineSequence()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toList()
+            ?.takeLast(2)
+            ?.joinToString(" | ")
+            ?.replace(Regex("(?:/[A-Za-z0-9._-]+){3,}"), "<path>")
+            ?.replace(Regex("[A-Za-z]:\\\\[^\\s\"']+"), "<path>")
+            ?.take(160)
+            ?.trim()
+        return cleaned?.takeIf { it.isNotEmpty() }
     }
 }

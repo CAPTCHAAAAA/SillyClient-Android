@@ -75,8 +75,11 @@ Android `shouldOverrideUrlLoading` 不覆盖任意 POST 导航或应用主动 `l
 `DependencyInstaller` 使用内置 Node、共享 npm 完整性缓存和实例自身清单安装。
 已知清单/锁文件不匹配、无锁文件或已有部分依赖时选择 `npm install`；干净且适合
 锁文件安装的目录选择 `npm ci`，仅已识别的锁文件不一致错误允许回退到 `install`。
-两种命令共用十分钟总预算，网络请求有界重试，仅配置官方 `registry.npmjs.org`，
-不再轮换第三方镜像。外部存储安装禁用 npm bin 链接，生命周期命令的 Node 入口
+两种命令共用十分钟总预算，网络请求有界重试，采用与 Windows 端一致的双源回退策略：
+优先 `https://registry.npmmirror.com`，仅在明确网络/HTTP 错误时自动回退官方
+`https://registry.npmjs.org`（本地存储、权限与完整性错误绝不盲切，已下载缓存与
+半成品依赖目录在回退时保留，且继续依赖 `package-lock.json` 官方完整性校验）。
+外部存储安装禁用 npm bin 链接，生命周期命令的 Node 入口
 明确指向内置二进制。每十五秒检查等待诊断，区分累计耗时、最近输出和 npm 阶段；
 超时或取消先确认旧进程退出，不能同时启动两个依赖写入者。
 

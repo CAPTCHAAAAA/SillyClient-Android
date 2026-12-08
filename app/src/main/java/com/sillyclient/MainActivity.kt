@@ -185,7 +185,8 @@ class MainActivity : BridgeActivity() {
         val ipv6: Boolean = false,
         val dnsIpv6: Boolean = false,
         val heartbeat: Int = 0,
-        val keepAlive: Boolean = false
+        val keepAlive: Boolean = false,
+        val maxOldSpaceSizeMb: Int = 0
     )
 
     private data class ActiveExportDocument(
@@ -234,13 +235,62 @@ class MainActivity : BridgeActivity() {
     )
     private val serverSessions = java.util.concurrent.ConcurrentHashMap<String, ServerSession>()
 
-    /** 回环端口探测：仅校验 127.0.0.1 绑定（服务以 HOST=127.0.0.1 启动）。 */
+    /** 回环端口探测：允许 SO_REUSEADDR 避免 60s TCP TIME_WAIT 误判被占导致端口漂移丢浏览器插件记录。 */
     private fun isLoopbackPortFree(port: Int): Boolean = runCatching {
         java.net.ServerSocket().use { socket ->
-            socket.reuseAddress = false
+            socket.reuseAddress = true
             socket.bind(java.net.InetSocketAddress("127.0.0.1", port))
         }
     }.isSuccess
+
+    /** 在旧进程完全退出后再解析可用端口：对原目标端口先短暂重试，最大限度保住浏览器 Origin 稳定。 */
+    private fun resolveEffectivePort(port: Int, config: InstanceConfig): Int {
+        val primaryFree = fun(candidate: Int): Boolean {
+            val heldByPeer = serverSessions.values.any { it.port == candidate && it.process?.isAlive == true }
+            return !heldByPeer && isLoopbackPortFree(candidate)
+        }
+        for (attempt in 0 until 6) {
+            if (primaryFree(port)) return port
+            if (attempt < 5) Thread.sleep(250)
+        }
+        if (config.listen) {
+            throw IllegalStateException(
+                "端口 $port 已被占用；请先停止占用该端口的实例，或为本实例更换端口后再启动"
+            )
+        }
+        var effectivePort = port + 1
+        while (effectivePort <= port + 100 && effectivePort <= 65535) {
+            if (primaryFree(effectivePort)) {
+                appendLog("[WARN] 端口 $port 被占用，本次临时顺延至 $effectivePort（已保留实例原端口配置，避免永久漂移）")
+                return effectivePort
+            }
+            effectivePort++
+        }
+        throw IllegalArgumentException("端口 $port 起的 100 个端口均被占用，请停止部分实例或更换端口后再启动")
+    }
+
+    /** 根据用户配置与设备物理内存计算安全的 Node.js V8 堆上限（MB）。 */
+    private fun resolveNodeOldSpaceMb(requestedMb: Int): Int {
+        val defaultMb = 2048
+        val raw = if (requestedMb <= 0) defaultMb else requestedMb.coerceIn(512, 16384)
+        val totalRamMb = runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val info = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            (info.totalMem / (1024L * 1024L)).toInt()
+        }.getOrDefault(0)
+        if (totalRamMb > 0) {
+            val safeCap = (totalRamMb * 0.70).toInt().coerceAtLeast(1024)
+            if (raw > safeCap) {
+                appendLog("[WARN] 运行内存上限 ${raw}MB 超过设备安全阈值，已自动钳位至 ${safeCap}MB（设备总内存 ${totalRamMb}MB）")
+                return safeCap
+            }
+        }
+        return raw
+    }
+
+    @Volatile private var lastDependencyFailureReason: String? = null
+    private val serverOomDetected = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private var tavernAuthHost: String? = null
     private var tavernAuthUsername: String? = null
     private var tavernAuthPassword: String? = null
@@ -714,6 +764,7 @@ class MainActivity : BridgeActivity() {
             setLayerType(View.LAYER_TYPE_NONE, null)
             isNestedScrollingEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             addJavascriptInterface(tavernDownloadBridge, "SillyClientAndroidDownloads")
             renderEngineManager.attachBridges(this)
@@ -982,6 +1033,21 @@ class MainActivity : BridgeActivity() {
     // ponytail: BridgeActivity.load() now loads assets/public/index.html (Capacitor console).
     // Capacitor WebView is the primary content; native overlay sits on top via addContentView.
 
+    override fun onPause() {
+        super.onPause()
+        runCatching { CookieManager.getInstance().flush() }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && ::webView.isInitialized) {
+            runOnUiThread {
+                runCatching { webView.clearCache(false) }
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         // 启动器与酒馆统一全屏沉浸式 —— 始终隐藏系统栏
@@ -1043,6 +1109,9 @@ class MainActivity : BridgeActivity() {
         require(port in 1..65535) { "Invalid instance port" }
         require(config.ipv4 || config.ipv6) { "请至少启用 IPv4 或 IPv6" }
         require(config.heartbeat >= 0) { "Invalid heartbeat interval" }
+        require(config.maxOldSpaceSizeMb == 0 || config.maxOldSpaceSizeMb in 512..16384) {
+            "运行内存上限需为 0（自动）或 512–16384 之间的整数（单位 MB）"
+        }
         val paths = RuntimePaths.from(this)
         val id = RuntimePaths.normalizeInstanceId(instanceId)
         // 创建意图仅来自前端创建向导（createIntent=true）：同名已登记实例在其他位置时
@@ -1052,25 +1121,11 @@ class MainActivity : BridgeActivity() {
         // 多开：只停止同名实例的旧会话（重启语义），其余实例保持运行。
         val previousStop = processSupervisor.stopAllAsync(id)
         serverSessions.remove(id)?.process = null
-        // 端口消解：回环监听时静默顺延到空闲端口；LAN 共享（listen=true）必须报错，
-        // 否则用户对外公布的端口会被静默替换。
-        var effectivePort = port
-        while (effectivePort <= port + 100) {
-            val heldByPeer = serverSessions.values.any { it.port == effectivePort && it.process?.isAlive == true }
-            if (!heldByPeer && isLoopbackPortFree(effectivePort)) break
-            if (config.listen) throw IllegalStateException(
-                "端口 $effectivePort 已被占用；请先停止占用该端口的实例，或为本实例更换端口后再启动"
-            )
-            effectivePort++
-        }
-        require(effectivePort <= port + 100 && effectivePort <= 65535) {
-            "端口 $port 起的 100 个端口均被占用，请停止部分实例或更换端口后再启动"
-        }
         cleanupService.invalidate()
         serverProcess = null
         serverReady = false
-        tavernPort = effectivePort
-        tavernUrl = "http://${if (config.ipv4) "127.0.0.1" else "[::1]"}:$effectivePort/"
+        tavernPort = port
+        tavernUrl = "http://${if (config.ipv4) "127.0.0.1" else "[::1]"}:$port/"
         currentTavernInstanceId = id
         clearTavernBasicAuth()
         KeepAlive.acquire(this)
@@ -1089,6 +1144,12 @@ class MainActivity : BridgeActivity() {
             try {
                 previousStop.get(5, TimeUnit.SECONDS)
                 operations.ensureCurrent(operation)
+                val effectivePort = resolveEffectivePort(port, config)
+                val effectiveUrl = "http://${if (config.ipv4) "127.0.0.1" else "[::1]"}:$effectivePort/"
+                operations.commit(operation) {
+                    tavernPort = effectivePort
+                    tavernUrl = effectiveUrl
+                }
                 paths.ensureDirs()
                 ensureRuntimeReady()
                 instanceInstaller(paths).prepare(
@@ -1157,13 +1218,21 @@ class MainActivity : BridgeActivity() {
                     }
                 }
                 val lastServerOutputNanos = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
-                launched = startServer(paths, targetServerDir, effectivePort, config, operation) {
+                val recentServerLines = java.util.Collections.synchronizedList(mutableListOf<String>())
+                serverOomDetected.remove(id)
+                launched = startServer(paths, targetServerDir, effectivePort, config, operation) { line ->
                     lastServerOutputNanos.set(System.nanoTime())
+                    synchronized(recentServerLines) {
+                        recentServerLines.add(line)
+                        if (recentServerLines.size > 4) recentServerLines.removeAt(0)
+                    }
                 }
                 check(launched != null) { "Node.js 服务启动失败，请检查实例完整性" }
                 appendLog("[OK] Node.js process launched")
                 updateProgress(99, "Waiting for server")
-                if (pollUntilReady(tavernUrl, launched, operation, lastServerOutputNanos)) {
+                if (pollUntilReady(effectiveUrl, effectivePort, id, launched, operation, lastServerOutputNanos) {
+                    synchronized(recentServerLines) { recentServerLines.joinToString("\n") }
+                }) {
                     // The first successful start compiled the frontend libraries;
                     // harvest that cache so later instances start warm.
                     bundledDependencyArchive(paths) { operations.ensureCurrent(operation) }?.let { (key, _) ->
@@ -1172,11 +1241,6 @@ class MainActivity : BridgeActivity() {
                     operations.commit(operation) {
                         presetTransaction?.commit()
                         extensionsTransaction?.commit()
-                        // 多开：服务进程在就绪后脱离启动操作的生命周期——
-                        // 此后任何新操作（如下一次启动/维护）的取消都不会杀死本实例。
-                        processSupervisor.forget(launched)
-                        processSupervisor.track(launched, id)
-                        serverSessions[id] = ServerSession(id, launched, effectivePort, tavernUrl, ready = true)
                     }
                     instanceUsageStore.begin(id, targetServerDir)
                     // Archive after the server is ready so the heavy tree copy cannot
@@ -1636,6 +1700,7 @@ class MainActivity : BridgeActivity() {
      */
     fun exitTavern() {
         if (!isWebViewVisible) return
+        runCatching { CookieManager.getInstance().flush() }
         isWebViewVisible = false
         chameleonController.reset()
         tavernStatusHint.dismiss()
@@ -1660,6 +1725,7 @@ class MainActivity : BridgeActivity() {
      * 由前端"停止"按钮调用。
      */
     fun closeTavern(instanceId: String? = null, operationId: String? = null) {
+        runCatching { CookieManager.getInstance().flush() }
         val targetId = instanceId?.takeIf { it.isNotBlank() }?.let { RuntimePaths.normalizeInstanceId(it) }
             ?: currentTavernInstanceId
         val operation = operations.current()
@@ -2090,7 +2156,7 @@ body:has(.popup[opening]) #chat {
         port: Int,
         config: InstanceConfig,
         operation: OperationCoordinator.Operation,
-        onOutputActivity: (() -> Unit)? = null
+        onOutputActivity: ((String) -> Unit)? = null
     ): Process? {
         operations.ensureCurrent(operation)
         paths.logsDir.mkdirs()
@@ -2115,7 +2181,8 @@ body:has(.popup[opening]) #chat {
             env["TMPDIR"] = paths.tmpDir.absolutePath
             env["HOST"] = "127.0.0.1"
             env["PORT"] = port.toString()
-            env["NODE_OPTIONS"] = "--max-old-space-size=2048"
+            val heapMb = resolveNodeOldSpaceMb(config.maxOldSpaceSizeMb)
+            env["NODE_OPTIONS"] = "--max-old-space-size=$heapMb"
             // V8 bytecode cache: repeat launches skip re-parsing thousands of CJS
             // modules, which dominates SillyTavern cold-start time on Android.
             env["NODE_COMPILE_CACHE"] = File(paths.tarvenHome, "node-compile-cache").apply { mkdirs() }.absolutePath
@@ -2129,8 +2196,13 @@ body:has(.popup[opening]) #chat {
                 processSupervisor.track(pb.start(), operation.instanceId, operation).also { process ->
                     serverProcess = process
                     processSupervisor.watch(process, onLine = { line ->
+                        if (line.contains("JavaScript heap out of memory", ignoreCase = true) ||
+                            line.contains("Allocation failed", ignoreCase = true) ||
+                            line.contains("Reached heap limit", ignoreCase = true)) {
+                            serverOomDetected[operation.instanceId] = true
+                        }
                         if (operations.isCurrent(operation)) {
-                            onOutputActivity?.invoke()
+                            onOutputActivity?.invoke(line)
                             LogService.append(File(paths.logsDir, "server.log"), line)
                             pushLog(line, operation)
                         }
@@ -2164,14 +2236,22 @@ body:has(.popup[opening]) #chat {
             serverReady = false
         }
         if (wasReady) {
+            val isOom = serverOomDetected.remove(instanceId) == true || code == 134 || code == 137
             // 运行期死亡：广播 exit（前端按实例置 stopped）；前台实例额外推就绪回落与错误提示。
             notifyRuntime("exit", JSObject()
                 .put("instanceId", instanceId)
                 .put("code", code), null, allowCancelled = true)
             if (currentTavernInstanceId == instanceId) {
                 pushReady(false, null, allowCancelled = true)
-                notifyRuntime("error", JSObject().put("message", "Node.js 进程已退出 (code $code)"), null, allowCancelled = true)
+                val exitMessage = if (isOom) {
+                    "Node.js 运行内存不足已退出 (code $code)：JavaScript heap out of memory，请前往「管理 → 启动参数」调高「运行内存上限 (MB)」后重试"
+                } else {
+                    "Node.js 进程已退出 (code $code)"
+                }
+                notifyRuntime("error", JSObject().put("message", exitMessage), null, allowCancelled = true)
             }
+        } else {
+            serverOomDetected.remove(instanceId)
         }
     }
 
@@ -2341,8 +2421,12 @@ body:has(.popup[opening]) #chat {
         } else if (restoreDependencies(archive, lockKey, targetServerDir, onRestoreProgress)) return true
         runtimeDiagnostic("deps.archive.miss instance=${operation.instanceId} key=${lockKey?.take(12) ?: "none"}")
         updateProgress(85, "正在安装依赖，请查看控制台进度")
-        val installed = DependencyInstaller(paths, operations, processSupervisor, ::appendLog, ::runtimeDiagnostic)
-            .install(targetServerDir, operation)
+        lastDependencyFailureReason = null
+        val installer = DependencyInstaller(paths, operations, processSupervisor, ::appendLog, ::runtimeDiagnostic)
+        val installed = installer.install(targetServerDir, operation)
+        if (!installed) {
+            lastDependencyFailureReason = installer.lastFailureReason
+        }
         runtimeDiagnostic("deps.npm.done result=$installed dir=${targetServerDir.name}")
         if (installed && !DependencyInstaller.hasRequiredPackages(targetServerDir)) {
             // npm 自报成功但复核失败：安装与校验之间文件状态变了（并发清理/FUSE 竞态），现场必须留下。
@@ -2511,6 +2595,7 @@ body:has(.popup[opening]) #chat {
     private fun instanceInstaller(paths: RuntimePaths) = InstanceInstaller(
         paths.serversDir, paths.installLocations, ::instanceDependenciesComplete,
         dependenciesDiagnosis = { DependencyInstaller.diagnoseRequiredPackages(it) },
+        dependencyFailureReason = { lastDependencyFailureReason },
         removeStaging = { directory, root, marker, verifyIdentity ->
             val operation = operations.context() ?: error("Missing installation cleanup operation")
             val interrupted = Thread.interrupted()
@@ -2645,14 +2730,18 @@ body:has(.popup[opening]) #chat {
         }.start()
     }
 
-    /** 刷新酒馆 WebView。 */
-    fun reloadTavern() {
-        if (isWebViewVisible) {
-            webView.reload()
-        } else {
-            // 沉浸式未激活时,提示用户
+    /** 刷新酒馆 WebView（ignoreCache=true 时先清 HTTP 缓存，不动 IndexedDB/localStorage/Cookie）。 */
+    fun reloadTavern(ignoreCache: Boolean = false): Boolean {
+        val hasLoadedPage = ::webView.isInitialized && (isWebViewVisible || (serverReady && !webView.url.isNullOrBlank()))
+        if (!hasLoadedPage) {
             pushLog("⚠ 酒馆未运行,无法刷新")
+            return false
         }
+        if (ignoreCache) {
+            webView.clearCache(true)
+        }
+        webView.reload()
+        return true
     }
 
     /** 清空宿主 WebView 缓存/Cookie/历史。 */
@@ -2746,7 +2835,7 @@ body:has(.popup[opening]) #chat {
     fun uninstallInstance(instanceId: String, installPath: String? = null, operationId: String? = null): Long {
         val paths = RuntimePaths.from(this)
         val id = RuntimePaths.normalizeInstanceId(instanceId)
-        val targetDir = paths.serverDirFor(id, installPath, create = false)
+        val removalTarget = paths.removalTargetFor(id, installPath)
         // 多开：删除只与目标实例自身相关（下方 stopAllAsync(id) 兜底停止），
         // 其他实例正在运行不再构成删除阻碍。
         check(!operations.hasPendingWork() || operations.current()?.instanceId == id) {
@@ -2771,7 +2860,7 @@ body:has(.popup[opening]) #chat {
                 }
                 runtimeDiagnostic("removal.stopped")
                 operations.ensureCurrent(operation)
-                val freed = uninstallInstanceFiles(id, targetDir)
+                val freed = uninstallInstanceFiles(id, removalTarget)
                 // 删除流程只拆卸前台视图：进程已被 stopAllAsync(id) 停止；绝不经
                 // closeTavern 二次停止/取消本操作，避免误杀后台物理清理线程。
                 runOnUiThread {
@@ -2890,50 +2979,60 @@ body:has(.popup[opening]) #chat {
         return exportInstanceToFile(instanceId, installPath, targetFileOrDir)
     }
 
-    private fun uninstallInstanceFiles(instanceId: String, targetDir: File): Long {
+    private fun uninstallInstanceFiles(
+        instanceId: String,
+        removalTarget: com.sillyclient.runtime.InstallLocationRegistry.RemovalTarget
+    ): Long {
         val paths = RuntimePaths.from(this)
         val operation = operations.context() ?: error("Missing removal operation")
-        runtimeDiagnostic("removal.begin")
+        val targetDir = removalTarget.directory
+        runtimeDiagnostic("removal.begin canDelete=${removalTarget.canDeleteFiles}")
         val parent = requireNotNull(targetDir.parentFile)
         paths.installLocations.allowedRootFor(targetDir)
-        // Committing the removal unregisters the instance; without storage
-        // access the physical delete would then fail and leave an orphaned
-        // directory the console no longer knows about. Refuse before that.
-        check(com.sillyclient.storage.InstanceStorageAccess.isGranted(this)) {
-            com.sillyclient.storage.InstanceStorageAccess.DENIED_MESSAGE
-        }
-        // Remnants of earlier interrupted removals in this root are reclaimed
-        // alongside; marked directories from any root are hidden by scanners.
-        sweepRemovalRemnants(parent, instanceId)
-        // 定版删除事务（验收契约：身份标记最后删、文件删完才解除登记）：
-        // 目录已被手动删除时直接解除登记；存在时先删内容、身份标记垫底、
-        // 空目录与注册注销在同一 commit 临界区完成，任何一步失败都保留注册信息可重试。
-        // 前台服务+唤醒锁全程持有：进程被 ROM 冻结/杀死也绝不留下半删状态。
-        KeepAlive.acquire(this)
-        try {
-            com.sillyclient.runtime.InstanceRemoval.remove(
-                targetDir, paths.installLocations.allowedRootFor(targetDir),
-                verifyIdentity = {
-                    require(paths.installLocations.resolve(instanceId, targetDir.absolutePath).canonicalFile ==
-                        targetDir.canonicalFile)
-                },
-                ensureActive = { operations.ensureCurrent(operation) },
-                removeChildren = { children ->
-                    NativeTreeRemoval(processSupervisor, fallbackRetries = 3).remove(
-                        children, targetDir, instanceId, operation,
-                        ensureActive = { operations.ensureCurrent(operation) },
-                        onProgress = { progress ->
-                            runtimeDiagnostic("removal.purge ${progress.removedEntries}")
-                            pushLog("正在删除实例文件 · ${progress.removedEntries} 项")
-                        }
-                    )
-                },
-                commit = { action -> operations.commit(operation, action) },
-                unregister = { paths.installLocations.unregisterAfterDelete(instanceId, targetDir) }
-            )
-            runtimeDiagnostic("removal.disappeared")
-        } finally {
-            KeepAlive.release(this)
+        if (!removalTarget.canDeleteFiles) {
+            // 未登记且无实例所有权标记的非空目录：只移除卡片元数据，原样保留磁盘文件防止误删用户目录。
+            appendLog("[WARN] 目标目录未登记且无实例标识，已仅解除卡片并完整保留磁盘文件")
+            runtimeDiagnostic("removal.preserved_unowned")
+        } else {
+            // Committing the removal unregisters the instance; without storage
+            // access the physical delete would then fail and leave an orphaned
+            // directory the console no longer knows about. Refuse before that.
+            check(com.sillyclient.storage.InstanceStorageAccess.isGranted(this)) {
+                com.sillyclient.storage.InstanceStorageAccess.DENIED_MESSAGE
+            }
+            // Remnants of earlier interrupted removals in this root are reclaimed
+            // alongside; marked directories from any root are hidden by scanners.
+            sweepRemovalRemnants(parent, instanceId)
+            // 定版删除事务（验收契约：身份标记最后删、文件删完才解除登记）：
+            // 目录已被手动删除时直接解除登记；存在时先删内容、身份标记垫底、
+            // 空目录与注册注销在同一 commit 临界区完成，任何一步失败都保留注册信息可重试。
+            // 前台服务+唤醒锁全程持有：进程被 ROM 冻结/杀死也绝不留下半删状态。
+            KeepAlive.acquire(this)
+            try {
+                com.sillyclient.runtime.InstanceRemoval.remove(
+                    targetDir, paths.installLocations.allowedRootFor(targetDir),
+                    verifyIdentity = {
+                        val verified = paths.installLocations.resolveForRemoval(instanceId, targetDir.absolutePath)
+                        require(verified.canDeleteFiles && verified.directory.canonicalFile == targetDir.canonicalFile)
+                    },
+                    ensureActive = { operations.ensureCurrent(operation) },
+                    removeChildren = { children ->
+                        NativeTreeRemoval(processSupervisor, fallbackRetries = 3).remove(
+                            children, targetDir, instanceId, operation,
+                            ensureActive = { operations.ensureCurrent(operation) },
+                            onProgress = { progress ->
+                                runtimeDiagnostic("removal.purge ${progress.removedEntries}")
+                                pushLog("正在删除实例文件 · ${progress.removedEntries} 项")
+                            }
+                        )
+                    },
+                    commit = { action -> operations.commit(operation, action) },
+                    unregister = { paths.installLocations.unregisterAfterDelete(instanceId, targetDir) }
+                )
+                runtimeDiagnostic("removal.disappeared")
+            } finally {
+                KeepAlive.release(this)
+            }
         }
         instanceRepository.invalidate(targetDir)
         instanceUsageStore.remove(instanceId, targetDir)
@@ -3077,9 +3176,12 @@ body:has(.popup[opening]) #chat {
 
     private fun pollUntilReady(
         url: String,
+        port: Int,
+        instanceId: String,
         process: Process,
         operation: OperationCoordinator.Operation,
-        lastOutputNanos: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+        lastOutputNanos: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(System.nanoTime()),
+        recentOutputProvider: () -> String? = { null }
     ): Boolean {
         val started = System.nanoTime()
         var nextLog = started + TimeUnit.SECONDS.toNanos(5)
@@ -3099,6 +3201,11 @@ body:has(.popup[opening]) #chat {
                     operations.commit(operation) {
                         check(serverProcess === process && process.isAlive) { "Server process changed" }
                         serverReady = true
+                        // Issue #29：在 pushReady(true) 广播前原子登记 serverSessions 与进程托管，
+                        // 确保就绪瞬间进程退出也能触发 wasReady=true 的 exit 广播，不留假运行态。
+                        processSupervisor.forget(process)
+                        processSupervisor.track(process, instanceId)
+                        serverSessions[instanceId] = ServerSession(instanceId, process, port, url, ready = true)
                     }
                     appendLog("[OK] SillyTavern is online at $url")
                     pushProgress(100f, "Ready")
@@ -3109,10 +3216,18 @@ body:has(.popup[opening]) #chat {
             }
             operations.ensureCurrent(operation)
             if (!process.isAlive) {
-                appendLog("[ERR] Node process exited (code ${process.exitValue()})")
+                val code = process.exitValue()
+                val isOom = serverOomDetected.remove(instanceId) == true || code == 134 || code == 137
+                appendLog("[ERR] Node process exited (code $code)")
                 appendLog("[ERR] Check server.log for details")
                 setStatus("Server crashed")
-                pushError("Node.js 进程已退出 (code ${process.exitValue()}),请检查 server.log")
+                val errMsg = if (isOom) {
+                    "Node.js 运行内存不足已退出 (code $code)：JavaScript heap out of memory，请前往「管理 → 启动参数」调高「运行内存上限 (MB)」后重试"
+                } else {
+                    val tail = com.sillyclient.runtime.StartupReadinessPolicy.sanitizeLogTail(recentOutputProvider())
+                    if (tail != null) "Node.js 进程已退出 (code $code)：$tail" else "Node.js 进程已退出 (code $code),请检查 server.log"
+                }
+                pushError(errMsg)
                 return false
             }
             val now = System.nanoTime()
@@ -3130,7 +3245,8 @@ body:has(.popup[opening]) #chat {
             processAlive = process.isAlive,
             lastFailure = lastProbe?.failure,
             lastStatus = lastProbe?.status,
-            silentSeconds = silentSec
+            silentSeconds = silentSec,
+            lastLogTail = recentOutputProvider()
         )
         appendLog("[ERR] Backend not ready after ${elapsedSec}s (probe=${lastProbe?.failure}/${lastProbe?.status}, silent=${silentSec}s)")
         setStatus("No response")

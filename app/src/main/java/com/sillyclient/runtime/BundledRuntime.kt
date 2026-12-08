@@ -74,11 +74,32 @@ class BundledRuntime(
         // or a leftover entry can never surface as a half-written runtime.
         val usrParent = paths.usrDir.parentFile ?: paths.tarvenHome
         val staging = Files.createTempDirectory(usrParent.toPath(), ".usr-staging-").toFile()
+        val archiveTempDir = Files.createTempDirectory(usrParent.toPath(), ".usr-archive-").toFile()
         try {
             for (asset in listOf("bootstrap/rootfs/rootfs-libs.zip", "bootstrap/rootfs/rootfs-usr.zip")) {
-                openAsset(asset).use { RuntimeFileUtils.unzipStream(it, staging) {
-                    checkInterrupted()
-                } }
+                val archiveName = asset.substringAfterLast('/')
+                val tempZip = File(archiveTempDir, archiveName)
+                try {
+                    openAsset(asset).use { input ->
+                        tempZip.outputStream().use { output ->
+                            val buffer = ByteArray(65_536)
+                            var count: Int
+                            while (input.read(buffer).also { count = it } >= 0) {
+                                checkInterrupted()
+                                output.write(buffer, 0, count)
+                            }
+                        }
+                    }
+                    RuntimeFileUtils.unzipFile(tempZip, staging) {
+                        checkInterrupted()
+                    }
+                } catch (zipError: java.util.zip.ZipException) {
+                    throw java.util.zip.ZipException(
+                        "内置运行时包（$archiveName）损坏或不完整，请重新下载官方安装包后覆盖安装：${zipError.message}"
+                    ).apply { initCause(zipError) }
+                } finally {
+                    tempZip.delete()
+                }
             }
             check(File(staging, "lib/node_modules/npm/bin/npm-cli.js").isFile &&
                 File(staging, "lib").isDirectory) { "The bundled runtime archive is incomplete" }
@@ -98,6 +119,7 @@ class BundledRuntime(
                 Files.move(temp, marker.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } finally { Files.deleteIfExists(temp) }
         } finally {
+            archiveTempDir.deleteRecursively()
             staging.deleteRecursively()
         }
     }
