@@ -2732,9 +2732,10 @@ body:has(.popup[opening]) #chat {
 
     /** 刷新酒馆 WebView（ignoreCache=true 时先清 HTTP 缓存，不动 IndexedDB/localStorage/Cookie）。 */
     fun reloadTavern(ignoreCache: Boolean = false): Boolean {
-        val hasLoadedPage = ::webView.isInitialized && (isWebViewVisible || (serverReady && !webView.url.isNullOrBlank()))
+        val currentUrl = if (::webView.isInitialized) webView.url?.trim().orEmpty() else ""
+        val hasRealUrl = currentUrl.isNotEmpty() && !currentUrl.equals("about:blank", ignoreCase = true)
+        val hasLoadedPage = ::webView.isInitialized && hasRealUrl && (isWebViewVisible || serverReady || currentTavernInstanceId != null)
         if (!hasLoadedPage) {
-            pushLog("⚠ 酒馆未运行,无法刷新")
             return false
         }
         if (ignoreCache) {

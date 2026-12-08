@@ -873,9 +873,14 @@ class TarvenEnvPlugin : Plugin() {
         val ignoreCache = call.data.optBoolean("ignoreCache", false)
         act.runOnUiThread {
             if (act.reloadTavern(ignoreCache)) {
-                call.resolve()
+                call.resolve(JSObject().put("success", true).put("reloaded", true))
             } else {
-                call.reject("当前没有已打开的酒馆页面")
+                call.resolve(
+                    JSObject()
+                        .put("success", false)
+                        .put("reloaded", false)
+                        .put("reason", "no-tavern-open")
+                )
             }
         }
     }
