@@ -1,5 +1,11 @@
 # SillyClient 工作树规约与接手中枢：Android 主力加固与设置/导出重构 (Release Hardening Android)
 
+## 2026-12-14 Android 1.15.7 / 83 动画频闪彻底修复与全端统一
+
+实机（小米 14 / `af72222f` / Android 16 / WebView 158）已确认动画期画面分块与频闪彻底消失。本版同步全端统一的轻量化渲染基线（移除 `<SurfaceBackdrop />` 克隆世界、恢复经典 `@keyframes`、移除 `@property` 主线程重绘、卸载闲置全屏层、补齐停止态卡片 `inset: -1px` 全覆盖展开遮罩与 `14px` 圆角磨砂详情面板）并保留 `MainActivity.kt` 反向切换透明度修正。
+
+Android 前端 156 项、JVM 48 套件（514 通过、24 跳过、0 失败）、签名、Release lint、正式 APK（`versionName=1.15.7` / `versionCode=83`、SHA-256 `9e9622a5...`）及 33 项前端资产 + 4 项 Git 桥接文件逐字节核验通过。成品归档于 `Local/artifacts/android-flicker-20261214/android-build83-v1.15.7/`，核验记录见 `Local/evidence/android-flicker-20261214/apk-verification-1157.json`。
+
 ## 2026-12-12 1.15.6 versionCode 82 本地修改
 
 静态资源网关按服务会话绑定实际启动目录，打开文件后复核会话，修复路径归属和 `+` 文件名处理。扫描复用用量记录快照。前端已同步并校验内置资源，155 项前端测试和 27 项 JVM 测试通过。未签名打包或真机验证。

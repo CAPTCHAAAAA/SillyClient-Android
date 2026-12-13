@@ -1770,8 +1770,10 @@ class MainActivity : BridgeActivity() {
             webViewScreen.layoutParams = lp
         }
         isWebViewVisible = false
+        root.animate().cancel()
         webViewScreen.visibility = View.GONE
         root.visibility = View.GONE
+        root.alpha = 1f
         serverProcess = null
         serverReady = false
         tavernUrl = ""
@@ -1852,19 +1854,20 @@ class MainActivity : BridgeActivity() {
 
     private fun switchToWebView(animate: Boolean) {
         isWebViewVisible = true
-        // Show native overlay (tavernWebView + FCC) — Capacitor console stays behind it.
+        // Reverse an unfinished exit at its current opacity. Never cache the two
+        // live WebViews into an extra full-screen hardware layer during a fade.
+        root.animate().cancel()
+        if (!animate) root.alpha = 1f
+        else if (root.visibility != View.VISIBLE) root.alpha = 0f
+        webViewScreen.alpha = 1f
         root.visibility = View.VISIBLE
         webViewScreen.visibility = View.VISIBLE
         pushMode("tavern", true)
         if (animate) {
-            root.animate().cancel()
-            webViewScreen.alpha = 1f
-            root.alpha = 0f
             root.animate()
                 .alpha(1f)
                 .setDuration(220)
                 .setInterpolator(DecelerateInterpolator(1.5f))
-                .withLayer()
                 .withEndAction {
                     if (isDestroyed || isFinishing) return@withEndAction
                     if (isWebViewVisible) {
@@ -1876,8 +1879,6 @@ class MainActivity : BridgeActivity() {
                 }
                 .start()
         } else {
-            webViewScreen.alpha = 1f
-            root.alpha = 1f
             bridge?.webView?.apply {
                 onPause()
                 visibility = View.GONE
@@ -1887,6 +1888,7 @@ class MainActivity : BridgeActivity() {
 
     private fun switchToHome(animate: Boolean, tavernRunning: Boolean = false) {
         isWebViewVisible = false
+        root.animate().cancel()
         // 复位键盘避让平移：隐藏中的视图不参与 insets 分发，回到启动器时键盘必已收起。
         webViewScreen.translationY = 0f
         // 唤醒底座 Capacitor 控制台
@@ -1895,12 +1897,10 @@ class MainActivity : BridgeActivity() {
             onResume()
         }
         if (animate && webViewScreen.isShown) {
-            root.animate().cancel()
             root.animate()
                 .alpha(0f)
                 .setDuration(220)
                 .setInterpolator(DecelerateInterpolator(1.5f))
-                .withLayer()
                 .withEndAction {
                     if (isDestroyed || isFinishing) return@withEndAction
                     if (isWebViewVisible) return@withEndAction
@@ -1926,6 +1926,7 @@ class MainActivity : BridgeActivity() {
             // Hide native overlay — Capacitor console shows underneath.
             webViewScreen.visibility = View.GONE
             root.visibility = View.GONE
+            root.alpha = 1f
             pushMode("launcher", tavernRunning)
             pushReady(true)
         }
