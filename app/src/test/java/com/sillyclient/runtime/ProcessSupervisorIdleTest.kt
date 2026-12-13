@@ -1,7 +1,12 @@
 package com.sillyclient.runtime
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,6 +16,61 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class ProcessSupervisorIdleTest {
+    private class SlowDestroyProcess : Process() {
+        val destroying = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        private val exited = CountDownLatch(1)
+
+        override fun getOutputStream() = ByteArrayOutputStream()
+        override fun getInputStream() = byteArrayOf().inputStream()
+        override fun getErrorStream() = byteArrayOf().inputStream()
+        override fun isAlive() = exited.count != 0L
+        override fun exitValue(): Int { check(!isAlive); return 0 }
+        override fun waitFor(): Int { exited.await(); return 0 }
+        override fun waitFor(timeout: Long, unit: TimeUnit) = exited.await(timeout, unit)
+        override fun destroy() {
+            calls.incrementAndGet()
+            destroying.countDown()
+            release.await()
+            exited.countDown()
+        }
+        override fun destroyForcibly(): Process { destroy(); return this }
+    }
+
+    @Test
+    fun cancellingAndStoppingAnInstanceReturnsBeforeBlockedDestroyButBarrierWaitsForExit() {
+        OperationCoordinator().use { operations ->
+            ProcessSupervisor(operations).use { supervisor ->
+                val caller = Executors.newSingleThreadExecutor()
+                val operation = operations.begin("install")
+                val child = SlowDestroyProcess()
+                val other = SlowDestroyProcess()
+                try {
+                    supervisor.track(child, "install", operation)
+                    supervisor.track(other, "other")
+                    val request = caller.submit<Future<*>> {
+                        check(operations.cancel("install", operation.operationId))
+                        supervisor.stopAllAsync("install")
+                    }
+                    assertTrue(child.destroying.await(2, TimeUnit.SECONDS))
+                    val barrier = request.get(2, TimeUnit.SECONDS)
+                    assertFalse(barrier.isDone)
+                    child.release.countDown()
+                    barrier.get(2, TimeUnit.SECONDS)
+                    assertFalse(child.isAlive)
+                    assertEquals(1, child.calls.get())
+                    assertTrue(supervisor.hasProcesses("other"))
+                    assertEquals(0, other.calls.get())
+                } finally {
+                    child.release.countDown()
+                    other.release.countDown()
+                    caller.shutdownNow()
+                }
+            }
+        }
+    }
+
     private fun node(): String {
         val executable = System.getenv("SILLYCLIENT_CONFIGURATION_NODE")?.let(::File)
         assumeTrue("A local Node executable is required for controlled child process tests", executable?.isFile == true)

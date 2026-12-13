@@ -12,6 +12,16 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class RuntimeConfigurationTest {
+    private fun ProcessBuilder.startServerFixture(): Process {
+        // Windows CreateProcess cannot fit the embedded bootstrap in a single command line.
+        if (File.separatorChar == '\\' && command().getOrNull(1) == "-e" && command()[2].length >= 32767) {
+            val bootstrap = File.createTempFile("server-bootstrap-", ".cjs", directory())
+            bootstrap.writeText(command()[2])
+            command(command()[0], bootstrap.absolutePath)
+        }
+        return start()
+    }
+
     private fun withConfiguration(
         action: (File, RuntimeConfiguration, OperationCoordinator, OperationCoordinator.Operation) -> Unit
     ) {
@@ -228,7 +238,7 @@ class RuntimeConfigurationTest {
         val builder = configuration.serverBuilder(directory, JSONObject().put("port", 9234)
             .put("browserLaunch.enabled", false).put("protocol.ipv4", true))
         assertTrue(builder.environment().containsKey("SILLYCLIENT_CONFIG_VALUES"))
-        val process = builder.start()
+        val process = builder.startServerFixture()
         try {
             assertTrue("Synthetic server did not exit", process.waitFor(10, TimeUnit.SECONDS))
             val output = process.inputStream.bufferedReader().use { it.readText() }
@@ -264,7 +274,7 @@ class RuntimeConfigurationTest {
         assertTrue(config.setLastModified(1_234_567_000L))
         val originalModified = config.lastModified()
         val process = configuration.serverBuilder(directory, JSONObject().put("port", 8123)
-            .put("browserLaunch.enabled", false)).start()
+            .put("browserLaunch.enabled", false)).startServerFixture()
         try {
             assertTrue(process.waitFor(10, TimeUnit.SECONDS))
             val output = process.inputStream.bufferedReader().use { it.readText() }
@@ -283,7 +293,7 @@ class RuntimeConfigurationTest {
         for (original in listOf("port: [broken\n", "- sequence\n", "browserLaunch: false\n")) {
             config.writeText(original)
             val process = configuration.serverBuilder(directory, JSONObject().put("port", 8123)
-                .put("browserLaunch.enabled", false)).start()
+                .put("browserLaunch.enabled", false)).startServerFixture()
             try {
                 assertTrue(process.waitFor(10, TimeUnit.SECONDS))
                 val output = process.inputStream.bufferedReader().use { it.readText() }
@@ -375,7 +385,7 @@ class RuntimeConfigurationTest {
         val process = configuration.serverBuilder(
             directory,
             JSONObject().put("port", 8000).put("browserLaunch.enabled", false)
-        ).start()
+        ).startServerFixture()
         try {
             assertTrue("Synthetic server did not exit", process.waitFor(10, TimeUnit.SECONDS))
             val output = process.inputStream.bufferedReader().use { it.readText() }
@@ -470,7 +480,7 @@ class RuntimeConfigurationTest {
             JSONObject().put("port", 8000).put("browserLaunch.enabled", false)
         )
         builder.environment()["SILLYCLIENT_GIT_BRIDGE_DIR"] = bridgeDir.absolutePath
-        val process = builder.start()
+        val process = builder.startServerFixture()
         try {
             assertTrue("Synthetic server did not exit", process.waitFor(10, TimeUnit.SECONDS))
             val output = process.inputStream.bufferedReader().use { it.readText() }

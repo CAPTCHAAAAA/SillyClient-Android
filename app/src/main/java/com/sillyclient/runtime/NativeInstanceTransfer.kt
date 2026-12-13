@@ -90,6 +90,7 @@ class NativeInstanceTransfer(
             const CONCURRENCY = 8;
             const manifest = new Map();
             let lastProgress = 0, files = 0, bytes = 0, totalFiles = 0, totalBytes = 0, totalEntries = 0;
+            let sourceEntries = 0;
             function progress(stage, force = false) {
                 const now = Date.now();
                 if (force || now - lastProgress >= 250) {
@@ -141,7 +142,6 @@ class NativeInstanceTransfer(
              * cannot overwrite one another's chunks.
              */
             async function copyEntry(relative, entry) {
-                if (entry.type === 'bin-link') { files++; return; }
                 const buffer = Buffer.allocUnsafe(1024 * 1024);
                 const input = await fsp.open(checkedJoin(source, relative),
                     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
@@ -208,8 +208,11 @@ class NativeInstanceTransfer(
                             throw new Error('复制校验失败：目标文件与源内容不一致');
                         }
                     }
-                    files++;
-                    progress('verify');
+                    if (requireSourceIdentity) sourceEntries++;
+                    else {
+                        files++;
+                        progress('verify');
+                    }
                     if (type === 'directory') verifyWalk(base, file, name, depth + 1, requireSourceIdentity);
                 }
             }
@@ -227,6 +230,8 @@ class NativeInstanceTransfer(
                     files = 0;
                     const fileEntries = [];
                     for (const [relative, entry] of manifest) {
+                        if (entry.type === 'bin-link') continue;
+                        totalEntries++;
                         if (entry.type === 'directory') { fs.mkdirSync(checkedJoin(target, relative)); continue; }
                         fileEntries.push(relative);
                     }
@@ -245,10 +250,11 @@ class NativeInstanceTransfer(
                         { length: Math.min(CONCURRENCY, Math.max(fileEntries.length, 1)) }, runner));
                     if (failure !== null) throw failure;
                     progress('copy', true);
-                    totalEntries = manifest.size;
                     files = 0;
                     verifyWalk(source, source, '', 0, true);
+                    if (sourceEntries !== manifest.size) throw new Error('迁移校验失败：源目录缺少条目');
                     verifyWalk(target, target);
+                    if (files !== totalEntries) throw new Error('迁移校验失败：目标目录缺少条目');
                     progress('verify', true);
                 } catch (error) {
                     const collision = error && (error.code === 'EEXIST' || error.code === 'EISDIR');

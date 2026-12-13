@@ -134,17 +134,6 @@ class MainActivity : BridgeActivity() {
 
     val runtimePaths: RuntimePaths get() = RuntimePaths.from(this)
 
-    private val tavernStaticGateway by lazy {
-        TavernStaticGateway { resolveActiveServerDir() }
-    }
-
-    private fun resolveActiveServerDir(): File? {
-        val paths = RuntimePaths.from(this)
-        val id = currentTavernInstanceId?.takeIf { it.isNotBlank() } ?: "default"
-        val dir = paths.serverDirFor(id, create = false)
-        return if (dir.exists()) dir else null
-    }
-
     private val handler = Handler(Looper.getMainLooper())
     private val topColorPoll: Runnable = Runnable {
         if (isWebViewVisible) {
@@ -231,9 +220,15 @@ class MainActivity : BridgeActivity() {
         var process: Process?,
         var port: Int,
         var url: String,
-        var ready: Boolean
+        var ready: Boolean,
+        val staticGateway: TavernStaticGateway
     )
     private val serverSessions = java.util.concurrent.ConcurrentHashMap<String, ServerSession>()
+
+    private fun isCurrentStaticSession(session: ServerSession): Boolean =
+        serverReady && currentTavernInstanceId == session.instanceId && tavernUrl == session.url &&
+            serverProcess === session.process && session.process?.isAlive == true &&
+            serverSessions[session.instanceId] === session
 
     /** 回环端口探测：允许 SO_REUSEADDR 避免 60s TCP TIME_WAIT 误判被占导致端口漂移丢浏览器插件记录。 */
     private fun isLoopbackPortFree(port: Int): Boolean = runCatching {
@@ -844,10 +839,13 @@ class MainActivity : BridgeActivity() {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): WebResourceResponse? {
-                    if (request != null && TavernResourcePolicy.allows(
-                        tavernUrl, request.url.toString(), request.method, request.isForMainFrame,
-                        serverReady && serverProcess?.isAlive == true
-                    )) tavernStaticGateway.shouldInterceptRequest(request)?.let { return it }
+                    val session = currentTavernInstanceId?.let { serverSessions[it] }
+                    if (request != null && session != null && TavernResourcePolicy.allows(
+                        session.url, request.url.toString(), request.method, request.isForMainFrame,
+                        isCurrentStaticSession(session)
+                    )) session.staticGateway.shouldInterceptRequest(request) {
+                        isCurrentStaticSession(session)
+                    }?.let { return it }
                     return super.shouldInterceptRequest(view, request)
                 }
 
@@ -1230,7 +1228,7 @@ class MainActivity : BridgeActivity() {
                 check(launched != null) { "Node.js 服务启动失败，请检查实例完整性" }
                 appendLog("[OK] Node.js process launched")
                 updateProgress(99, "Waiting for server")
-                if (pollUntilReady(effectiveUrl, effectivePort, id, launched, operation, lastServerOutputNanos) {
+                if (pollUntilReady(effectiveUrl, effectivePort, id, targetServerDir, launched, operation, lastServerOutputNanos) {
                     synchronized(recentServerLines) { recentServerLines.joinToString("\n") }
                 }) {
                     // The first successful start compiled the frontend libraries;
@@ -1725,7 +1723,6 @@ class MainActivity : BridgeActivity() {
      * 由前端"停止"按钮调用。
      */
     fun closeTavern(instanceId: String? = null, operationId: String? = null) {
-        runCatching { CookieManager.getInstance().flush() }
         val targetId = instanceId?.takeIf { it.isNotBlank() }?.let { RuntimePaths.normalizeInstanceId(it) }
             ?: currentTavernInstanceId
         val operation = operations.current()
@@ -1734,6 +1731,10 @@ class MainActivity : BridgeActivity() {
             if (operationId != null) return
         } else if (!operations.cancel(instanceId, operationId)) {
             return
+        }
+        // Cancelling provisioning from the launcher has no page cookies to persist.
+        if (isWebViewVisible || serverReady || (targetId != null && serverSessions.containsKey(targetId))) {
+            runCatching { CookieManager.getInstance().flush() }
         }
         cleanupService.invalidate()
         if (targetId != null) {
@@ -2226,7 +2227,7 @@ body:has(.popup[opening]) #chat {
         val session = serverSessions[instanceId]
         val wasReady = session?.ready == true && session.process === process
         if (session?.process === process) {
-            serverSessions.remove(instanceId)
+            serverSessions.remove(instanceId, session)
             session.process = null
         }
         instanceUsageStore.finish(instanceId)
@@ -2364,14 +2365,6 @@ body:has(.popup[opening]) #chat {
         }
     }
 
-    private fun safeZipOutputFile(destination: File, entryName: String): File {
-        val root = destination.canonicalFile
-        val output = File(root, entryName).canonicalFile
-        val rootPrefix = root.path + File.separator
-        require(output.path.startsWith(rootPrefix)) { "ZIP entry escapes instance directory: $entryName" }
-        return output
-    }
-
     private fun ensureOperationActive() {
         operations.context()?.let(operations::ensureCurrent)
         if (Thread.currentThread().isInterrupted) throw CancellationException("Operation cancelled")
@@ -2422,7 +2415,11 @@ body:has(.popup[opening]) #chat {
         runtimeDiagnostic("deps.archive.miss instance=${operation.instanceId} key=${lockKey?.take(12) ?: "none"}")
         updateProgress(85, "正在安装依赖，请查看控制台进度")
         lastDependencyFailureReason = null
-        val installer = DependencyInstaller(paths, operations, processSupervisor, ::appendLog, ::runtimeDiagnostic)
+        val installer = DependencyInstaller(paths, operations, processSupervisor, ::appendLog, ::runtimeDiagnostic,
+            onProgress = { stage, detail ->
+                pushProgress(85f, stage, operation)
+                pushLog(detail, operation)
+            })
         val installed = installer.install(targetServerDir, operation)
         if (!installed) {
             lastDependencyFailureReason = installer.lastFailureReason
@@ -3179,6 +3176,7 @@ body:has(.popup[opening]) #chat {
         url: String,
         port: Int,
         instanceId: String,
+        serverDir: File,
         process: Process,
         operation: OperationCoordinator.Operation,
         lastOutputNanos: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(System.nanoTime()),
@@ -3199,6 +3197,8 @@ body:has(.popup[opening]) #chat {
                 }
                 if (result.ready) {
                     operations.ensureCurrent(operation)
+                    // 绑定本次启动的实际目录，避免每个资源请求都重新读取实例登记表。
+                    val staticGateway = TavernStaticGateway(serverDir)
                     operations.commit(operation) {
                         check(serverProcess === process && process.isAlive) { "Server process changed" }
                         serverReady = true
@@ -3206,7 +3206,7 @@ body:has(.popup[opening]) #chat {
                         // 确保就绪瞬间进程退出也能触发 wasReady=true 的 exit 广播，不留假运行态。
                         processSupervisor.forget(process)
                         processSupervisor.track(process, instanceId)
-                        serverSessions[instanceId] = ServerSession(instanceId, process, port, url, ready = true)
+                        serverSessions[instanceId] = ServerSession(instanceId, process, port, url, ready = true, staticGateway = staticGateway)
                     }
                     appendLog("[OK] SillyTavern is online at $url")
                     pushProgress(100f, "Ready")
@@ -3296,10 +3296,12 @@ body:has(.popup[opening]) #chat {
         }
     }
 
-    private fun pushProgress(pct: Float, text: String? = null) {
+    private fun pushProgress(
+        pct: Float, text: String? = null, operation: OperationCoordinator.Operation? = runtimeEventContext()
+    ) {
         val d = JSObject().put("percent", pct.toInt())
         if (text != null) d.put("stage", text)
-        notifyRuntime("progress", d)
+        notifyRuntime("progress", d, operation)
     }
 
     /**

@@ -106,19 +106,21 @@ function runScript(source, target, wrapperPrefix = "") {
   const wrapper = `
     const fsW = require('node:fs');
     const pathW = require('node:path');
-    const realOpenSync = fsW.openSync;
+    const fspW = require('node:fs/promises');
+    const realOpen = fspW.open;
     let mutated = false;
-    fsW.openSync = function (p, flags, mode) {
-      if (!mutated && p === pathW.join(${JSON.stringify(target)}, 'server.js') && (flags & 3) === 0) {
+    fspW.open = async function (p, flags, mode) {
+      const handle = await realOpen(p, flags, mode);
+      if (!mutated && p === pathW.join(${JSON.stringify(target)}, 'server.js')) {
         mutated = true;
         fsW.writeFileSync(pathW.join(${JSON.stringify(source)}, 'server.js'), 'changed during copy');
       }
-      return realOpenSync.call(fsW, p, flags, mode);
+      return handle;
     };
   `;
   const result = runScript(source, target, wrapper);
   check("during-copy mutation detected", result.code !== 0);
-  check("mutation message is Chinese", /[\u4e00-\u9fff]/.test(result.stderr));
+  check("mutation rejected by source metadata check", result.stderr.includes("源文件发生变化"));
 }
 
 // Scenario 4: source drift between scan and copy is caught by the metadata compare.
@@ -133,19 +135,42 @@ function runScript(source, target, wrapperPrefix = "") {
   const wrapper = `
     const fsW = require('node:fs');
     const pathW = require('node:path');
-    const realOpenSync = fsW.openSync;
+    const fspW = require('node:fs/promises');
+    const realOpen = fspW.open;
     let mutated = false;
-    fsW.openSync = function (p, flags, mode) {
-      if (!mutated && p === pathW.join(${JSON.stringify(source)}, 'early.txt') && (flags & 3) === 0) {
+    fspW.open = function (p, flags, mode) {
+      if (!mutated && p === pathW.join(${JSON.stringify(source)}, 'late.txt')) {
         mutated = true;
-        fsW.writeFileSync(pathW.join(${JSON.stringify(source)}, 'late.txt'), 'mutated-larger-content');
+        fsW.writeFileSync(p, 'mutated-larger-content');
       }
-      return realOpenSync.call(fsW, p, flags, mode);
+      return realOpen(p, flags, mode);
     };
   `;
   const result = runScript(source, target, wrapper);
   check("scan-to-copy drift detected", result.code !== 0);
-  check("drift message is Chinese", /[\u4e00-\u9fff]/.test(result.stderr));
+  check("drift rejected by source metadata check", result.stderr.includes("源文件发生变化"));
+}
+
+// A missing entry cannot be detected by checking only the files still present.
+for (const side of ["source", "target"]) {
+  const root = tempDir("missing-" + side);
+  const source = path.join(root, "source");
+  const target = path.join(root, "target");
+  fs.mkdirSync(source);
+  fs.mkdirSync(target);
+  fs.writeFileSync(path.join(source, "server.js"), "fixture");
+  const wrapper = `
+    const fsW = require('node:fs');
+    const readDir = fsW.readdirSync;
+    fsW.readdirSync = function (dir, options) {
+      if (dir === ${JSON.stringify(source)} && fsW.existsSync(${JSON.stringify(path.join(target, "server.js"))})) {
+        fsW.unlinkSync(${JSON.stringify(path.join(root, side, "server.js"))});
+      }
+      return readDir(dir, options);
+    };
+  `;
+  const result = runScript(source, target, wrapper);
+  check("missing " + side + " entry rejected", result.code !== 0 && result.stderr.includes("目录缺少条目"));
 }
 
 // Scenario 5: symlink handling (only when the host allows creating symlinks).
@@ -177,6 +202,7 @@ if (symlinksAvailable) {
     const root = tempDir("binlink");
     const source = path.join(root, "source");
     fs.mkdirSync(path.join(source, "node_modules/.bin"), { recursive: true });
+    fs.mkdirSync(path.join(source, "node_modules/package"), { recursive: true });
     fs.writeFileSync(path.join(source, "node_modules/package/cli.js"), "module command");
     fs.symlinkSync(path.join(source, "node_modules/package/cli.js"), path.join(source, "node_modules/.bin/command"));
     const target = path.join(root, "target");

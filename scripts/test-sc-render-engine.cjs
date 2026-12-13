@@ -808,7 +808,6 @@ test("full-fidelity visual CSS and short existing drawer durations remain unchan
   assert.match(source, /#chat \.mes:last-child\s*\{\s*transform:\s*translateZ\(0\)/);
   assert.match(source, /backdrop-filter:\s*blur\(24px\) saturate\(1\.4\)/);
   assert.match(source, /box-shadow:\s*0 16px 40px/);
-  assert.match(source, /duration:\s*90\b/);
-  assert.match(source, /duration:\s*70\b/);
+  assert.match(source, /duration:\s*toOpen\s*\?\s*90\s*:\s*70\b/);
   assert.doesNotMatch(source, /(?:maxFps|targetFps|streamingFpsLimit)\s*[:=]\s*30\b|duration:\s*260\b|__sc-scrolling/);
 });

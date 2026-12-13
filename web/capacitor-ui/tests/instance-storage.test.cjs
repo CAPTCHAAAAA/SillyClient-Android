@@ -242,6 +242,7 @@ function relocateFixture(overrides = {}, props = {}, platform = "android") {
     if (name.endsWith("/utils")) return { cn: (...parts) => parts.filter(Boolean).join(" "), formatDisplayVersion: String };
     if (name.endsWith("/layers")) return { LAYERS: { DIALOG_SURFACE: 2, DIALOG_BACKDROP: 1 } };
     if (name.endsWith("/LayerBackdrop")) return { LayerBackdrop: "LayerBackdrop" };
+    if (name.endsWith("/SurfaceBackdrop")) return { SurfaceBackdrop: "SurfaceBackdrop" };
     if (name.endsWith("/ActionButton")) return {
       ActionButton: ({ children, ...rest }) => react.createElement("button", { type: "button", ...rest }, children),
     };
@@ -297,7 +298,7 @@ function manageFixture(instance = local, overrides = {}) {
   const native = nativeFixture(overrides);
   const host = hookHost();
   const names = ["exportStatus", "isExporting", "importArchive", "importIncludeOptional", "importStatus",
-    "storageDiagnostic", "isInspectingImport", "isImporting", "localAboutInfo", "mp", "isLocalInstance",
+    "storageDiagnostic", "isInspectingImport", "isImporting", "mp", "isLocalInstance",
     "isInstanceRunning", "selectImportArchive", "importSelectedArchive", "exportInstanceArchive"];
   const statements = names.map(name => declaration(manageFile, name).parent.parent.getText(ast(manageFile)));
   const reset = nodes(manageFile, node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) &&

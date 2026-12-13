@@ -57,7 +57,10 @@ class InstanceRepository(
                 directories[id] = dir
             }
         }
-        return directories.map { (id, directory) -> metadata(id, directory, sizes[directory.absolutePath]?.bytes ?: 0L) }
+        val usages = usageStore?.usagesFor(directories)
+        return directories.map { (id, directory) ->
+            metadata(id, directory, sizes[directory.absolutePath]?.bytes ?: 0L, usages?.get(id))
+        }
     }
 
     fun info(directory: File): Metadata {
@@ -90,12 +93,14 @@ class InstanceRepository(
         !File(directory, InstanceRemoval.REMOVAL_MARKER).isFile &&
         !(directory.name == "node_modules" && !File(directory, "server.js").isFile)
 
-    private fun metadata(instanceId: String, directory: File, size: Long): Metadata {
+    private fun metadata(
+        instanceId: String, directory: File, size: Long,
+        usage: InstanceUsageStore.Usage? = usageStore?.usageFor(instanceId, directory)
+    ): Metadata {
         val installed = directory.exists()
         val source = File(directory, "server.js")
         val hasServer = source.isFile && ManagedFiles.isWithin(source, directory)
         val version = runCatching { readVersion(directory) }.getOrDefault("unknown")
-        val usage = usageStore?.usageFor(instanceId, directory)
         return Metadata(
             instanceId, version, directory.absolutePath, size, hasServer,
             if (installed) SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(directory.lastModified())) else "",

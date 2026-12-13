@@ -175,6 +175,19 @@ class InstanceUsageStore(
         usage(record, safeElapsedNow())
     }
 
+    /** Take one consistent ledger snapshot, then check external directories outside the session lock. */
+    internal fun usagesFor(directories: Map<String, File>): Map<String, Usage?> {
+        if (directories.isEmpty()) return emptyMap()
+        val (state, sessions, now) = synchronized(lock) {
+            Triple(readState(), activeSessions.toMap(), safeElapsedNow())
+        }
+        return directories.mapValues { (id, directory) ->
+            val record = state.records[normalizeId(id)] ?: return@mapValues null
+            if (!matches(record, canonicalPath(directory), identityOf(directory))) return@mapValues null
+            usage(record, now, sessions)
+        }
+    }
+
     /** Remove statistics only after the physical instance deletion succeeded. */
     fun remove(instanceId: String, directory: File? = null): Boolean = synchronized(lock) {
         val id = normalizeId(instanceId)
@@ -190,8 +203,10 @@ class InstanceUsageStore(
         true
     }
 
-    private fun usage(record: Record, nowElapsed: Long): Usage {
-        val live = activeSessions[record.instanceId]?.let {
+    private fun usage(
+        record: Record, nowElapsed: Long, sessions: Map<String, ActiveSession> = activeSessions
+    ): Usage {
+        val live = sessions[record.instanceId]?.let {
             elapsedDelta(it.startedElapsedMs, nowElapsed)
         } ?: 0L
         return Usage(

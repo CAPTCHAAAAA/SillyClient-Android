@@ -497,12 +497,39 @@ class DependencyInstallerTest {
     }
 
     @Test
+    fun filteredNpmTrafficKeepsTheLauncherInformedEvenWhenPrivateDiagnosticsAreBusy() {
+        var now = 0L
+        val pulses = mutableListOf<NpmProgress>()
+        val diagnostics = NpmDiagnostics(1, {}, onHeartbeat = pulses::add) { now }
+        diagnostics.start()
+        diagnostics.accept("npm warn Unknown project config \"allow-directory\"")
+        for (second in 1L..30L) {
+            now = second * 1_000_000_000L
+            diagnostics.accept("npm http fetch GET 200 https://private.test/secret 1ms (cache hit)")
+            if (second == 15L) now += 100_000_000L
+            diagnostics.heartbeat()
+            diagnostics.heartbeat()
+        }
+        assertEquals(listOf(15L, 30L), pulses.map { it.httpEvents })
+        assertEquals(30L, pulses.last().cacheEvents)
+        assertTrue(pulses.last().stage.contains("30 秒"))
+        assertTrue(pulses.last().detail.contains("有新输出"))
+        assertFalse(pulses.last().detail.contains("secret"))
+        diagnostics.finish(ProcessSupervisor.Result(null, false), cancelled = true)
+        now = 45_000_000_000L
+        diagnostics.heartbeat()
+        assertEquals(2, pulses.size)
+    }
+
+    @Test
     fun quietInstallationsReportTheLastCompletedPhaseWithoutScanningOrClaimingADeadlock() {
         var now = 0L
         val messages = mutableListOf<String>()
         val waiting = mutableListOf<Pair<Long, Long>>()
-        val diagnostics = NpmDiagnostics(1, messages::add, onWaiting = { elapsed, idle ->
-            waiting.add(elapsed to idle)
+        val pulses = mutableListOf<NpmProgress>()
+        val diagnostics = NpmDiagnostics(1, messages::add, onHeartbeat = {
+            pulses.add(it)
+            waiting.add(it.elapsedMillis to it.idleMillis)
         }) { now }
         diagnostics.start()
         diagnostics.accept("npm timing reify:diffTrees Completed in 235ms")
@@ -516,6 +543,7 @@ class DependencyInstallerTest {
         assertTrue(messages.last().contains("event=waiting elapsed_ms=15000 phase=reify:diffTrees"))
         assertTrue(messages.last().endsWith("idle_ms=15000"))
         assertEquals(listOf(15_000L to 15_000L), waiting)
+        assertTrue(pulses.single().detail.contains("15 秒暂无新输出"))
         now = 20_000_000_000L
         diagnostics.accept("some private lifecycle output")
         now = 30_000_000_000L
@@ -536,7 +564,7 @@ class DependencyInstallerTest {
         var now = 0L
         var waitingCalls = 0
         val messages = mutableListOf<String>()
-        val diagnostics = NpmDiagnostics(1, messages::add, onWaiting = { _, _ ->
+        val diagnostics = NpmDiagnostics(1, messages::add, onHeartbeat = {
             waitingCalls++
             error("unavailable UI logger")
         }) { now }

@@ -10,6 +10,40 @@ import org.junit.Test
 
 class InstanceUsageStoreTest {
     @Test
+    fun scanUsesOneInstantAndRefreshesIdentityAndTotalsOnNextScan() = withFixture { root ->
+        val servers = File(root, "servers")
+        val alpha = instance(servers, "alpha", "identity-alpha")
+        val beta = instance(servers, "beta", "identity-beta")
+        var elapsed = 0L
+        var tick = 0L
+        val store = InstanceUsageStore(File(root, "instance-usage.json"), elapsedClock = {
+            elapsed.also { elapsed += tick }
+        })
+        val repository = InstanceRepository(servers, usageStore = store)
+        store.begin("alpha", alpha)
+        store.begin("beta", beta)
+        try {
+            elapsed = 2_000_000_000L
+            tick = 1_000_000_000L
+            val first = repository.scan().associateBy { it.instanceId }
+            assertEquals(2_000L, first.getValue("alpha").totalUsageMs)
+            assertEquals(2_000L, first.getValue("beta").totalUsageMs)
+
+            tick = 0L
+            elapsed = 5_000_000_000L
+            store.finish("alpha")
+            File(beta, ".sc-identity").writeText("replacement")
+            val second = repository.scan().associateBy { it.instanceId }
+            assertEquals(5_000L, second.getValue("alpha").totalUsageMs)
+            assertEquals(0L, second.getValue("beta").totalUsageMs)
+            assertNull(second.getValue("beta").lastUsedAt)
+        } finally {
+            store.finish("alpha")
+            store.finish("beta")
+        }
+    }
+
+    @Test
     fun beginCheckpointAndFinishUseMonotonicElapsedTime() = withFixture { root ->
         var wall = 1_700_000_000_000L
         var elapsed = 10_000_000_000L

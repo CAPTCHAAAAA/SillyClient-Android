@@ -6,7 +6,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import java.util.concurrent.CompletableFuture
+import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -20,6 +21,7 @@ class ProcessSupervisor(private val operations: OperationCoordinator) : AutoClos
     @Volatile private var closed = false
     private val lifecycleLock = Any()
     private var generation = 0L
+    private var shutdown: Future<*>? = null
 
     fun generation(): Long = synchronized(lifecycleLock) { generation }
 
@@ -33,15 +35,14 @@ class ProcessSupervisor(private val operations: OperationCoordinator) : AutoClos
     }
 
     fun track(process: Process, instanceId: String, operation: OperationCoordinator.Operation? = null): Process {
+        processes[process] = Owned(instanceId, operation, null)
         if (closed) {
-            runCatching { process.destroyForcibly() }
+            stopAsync(process)
             throw CancellationException("Process supervisor is closed")
         }
-        processes[process] = Owned(instanceId, operation, null)
         try {
             val cancellation = operation?.let { operations.onCancel(it) { stopAsync(process) } }
-            if (processes.containsKey(process)) processes[process] = Owned(instanceId, operation, cancellation)
-            else cancellation?.close()
+            if (processes.replace(process, Owned(instanceId, operation, cancellation)) == null) cancellation?.close()
         } catch (error: Exception) {
             stopAsync(process)
             throw error
@@ -76,28 +77,21 @@ class ProcessSupervisor(private val operations: OperationCoordinator) : AutoClos
         }
     }
 
-    fun stopAllAsync(instanceId: String? = null): Future<*> {
-        val stopped = mutableListOf<Process>()
-        synchronized(lifecycleLock) {
-            generation++
-            processes.entries.toList()
-                .filter { instanceId == null || it.value.instanceId == instanceId }
-                .forEach { stopped.add(it.key); stopAsync(it.key) }
-        }
-        return termination.submit { check(stopped.none { it.isAlive }) { "An owned process has not exited yet" } }
+    fun stopAllAsync(instanceId: String? = null): Future<*> = synchronized(lifecycleLock) {
+        shutdown?.let { return it }
+        generation++
+        val stopped = processes.entries
+            .filter { instanceId == null || it.value.instanceId == instanceId }
+            .map { it.key }
+        stopped.forEach { stopAsync(it) }
+        termination.submit { check(stopped.none { it.isAlive }) { "An owned process has not exited yet" } }
     }
 
     fun stopAsync(process: Process): Future<*> {
-        if (process.isAlive) runCatching { process.destroyForcibly() }
-        if (termination.isShutdown) {
-            if (!process.isAlive) {
-                forget(process)
-                closeInBackground(process)
-            }
-            return CompletableFuture.completedFuture<Unit>(Unit)
-        }
-        return termination.submit {
+        // Cancellation can run on the UI thread under the operation lock. Even destroy may block.
+        val stop = FutureTask<Unit> {
             try {
+                if (process.isAlive) runCatching { process.destroyForcibly() }
                 process.waitFor(3, TimeUnit.SECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -108,6 +102,13 @@ class ProcessSupervisor(private val operations: OperationCoordinator) : AutoClos
                 }
             }
         }
+        try {
+            termination.execute(stop)
+        } catch (_: RejectedExecutionException) {
+            // A child can finish starting after close() has drained the termination queue.
+            Thread(stop, "SillyClient-stop-late").apply { isDaemon = true }.start()
+        }
+        return stop
     }
 
     /** Process lifetime is supervised concurrently with its output, not after EOF. */
@@ -236,9 +237,12 @@ class ProcessSupervisor(private val operations: OperationCoordinator) : AutoClos
     }
 
     override fun close() {
-        closed = true
-        stopAllAsync()
-        termination.submit { readers.shutdown() }
-        termination.shutdown()
+        synchronized(lifecycleLock) {
+            if (closed) return
+            closed = true
+            shutdown = stopAllAsync()
+            termination.submit { readers.shutdown() }
+            termination.shutdown()
+        }
     }
 }

@@ -13,6 +13,7 @@ class DependencyInstaller(
     private val supervisor: ProcessSupervisor,
     private val log: (String) -> Unit,
     private val diagnostic: (String) -> Unit = {},
+    private val onProgress: (stage: String, detail: String) -> Unit = { _, detail -> log(detail) },
     private val nanoTime: () -> Long = System::nanoTime,
     private val startProcess: (ProcessBuilder) -> Process = { it.start() }
 ) {
@@ -48,8 +49,8 @@ class DependencyInstaller(
                         log("[ERR] Dependency installation exhausted its total time budget; see npm-install.log")
                         return false
                     }
-                    val diagnostics = NpmDiagnostics(index + 1, diagnostic, onWaiting = { elapsed, idle ->
-                        log("[npm] 正在安装依赖，已用时 ${elapsed / 1000} 秒；最近 ${idle / 1000} 秒暂无新输出，请保持应用在前台")
+                    val diagnostics = NpmDiagnostics(index + 1, diagnostic, onHeartbeat = { progress ->
+                        if (operations.isCurrent(operation)) onProgress(progress.stage, progress.detail)
                     }, nanoTime = nanoTime)
                     diagnostics.start()
                     log("[npm] Running $subcommand with $registry (verified cache preferred)")
@@ -69,7 +70,7 @@ class DependencyInstaller(
                     }
                     val pulse = heartbeat.scheduleAtFixedRate({
                         if (operations.isCurrent(operation)) diagnostics.heartbeat()
-                    }, 15, 15, TimeUnit.SECONDS)
+                    }, NpmDiagnostics.PULSE_SECONDS, NpmDiagnostics.PULSE_SECONDS, TimeUnit.SECONDS)
                     var lastLog = 0L
                     val failure = NpmFailure()
                     val result = try {
@@ -289,15 +290,33 @@ internal class NpmFailure {
     }
 }
 
+internal data class NpmProgress(
+    val elapsedMillis: Long,
+    val idleMillis: Long,
+    val httpEvents: Long,
+    val cacheEvents: Long
+) {
+    val stage: String get() = "安装依赖 · 本轮 ${elapsedMillis / 1000} 秒"
+    val detail: String get() {
+        val activity = if (idleMillis >= NpmDiagnostics.PULSE_SECONDS * 1000) {
+            "最近 ${idleMillis / 1000} 秒暂无新输出"
+        } else {
+            "最近 ${NpmDiagnostics.PULSE_SECONDS} 秒内有新输出"
+        }
+        return "[npm] $stage，$activity（请求记录 $httpEvents，缓存记录 $cacheEvents）"
+    }
+}
+
 /** Only fixed phase labels and numeric counters may leave the private npm log. */
 internal class NpmDiagnostics(
     private val registryIndex: Int,
     private val emit: (String) -> Unit,
-    private val onWaiting: (elapsedMillis: Long, idleMillis: Long) -> Unit = { _, _ -> },
+    private val onHeartbeat: (NpmProgress) -> Unit = {},
     private val nanoTime: () -> Long = System::nanoTime
 ) {
     private val started = nanoTime()
     private var lastEmission = started
+    private var lastPulse = 0L
     private var lastOutput = started
     private var httpEvents = 0L
     private var cacheEvents = 0L
@@ -336,7 +355,16 @@ internal class NpmDiagnostics(
 
     @Synchronized
     fun heartbeat() {
-        if (!finished && nanoTime() - lastEmission >= 15_000_000_000L) publish("waiting")
+        if (finished) return
+        val now = nanoTime()
+        // HTTP and timing records are private. Their diagnostic throttle must not suppress UI updates.
+        val pulse = (now - started) / PULSE_NANOS
+        if (pulse <= lastPulse) return
+        lastPulse = pulse
+        val progress = NpmProgress(TimeUnit.NANOSECONDS.toMillis(now - started),
+            TimeUnit.NANOSECONDS.toMillis(now - lastOutput), httpEvents, cacheEvents)
+        runCatching { onHeartbeat(progress) }
+        if (now - lastEmission >= PULSE_NANOS) publish("waiting")
     }
 
     @Synchronized
@@ -355,10 +383,11 @@ internal class NpmDiagnostics(
             emit("npm registry=$registryIndex event=$event elapsed_ms=$elapsed phase=$phase phase_ms=$phaseMillis" +
                 " http_events=$httpEvents cache_events=$cacheEvents idle_ms=$idle$result")
         }
-        if (event == "waiting") runCatching { onWaiting(elapsed, idle) }
     }
 
     companion object {
+        const val PULSE_SECONDS = 15L
+        private val PULSE_NANOS = TimeUnit.SECONDS.toNanos(PULSE_SECONDS)
         private val TIMING = Regex("^npm timing (\\S+) Completed in ([0-9]{1,12})ms$")
         private val PHASES = setOf("npm", "command", "idealTree", "reify", "reifyNode", "build", "load", "arborist",
             "reify:loadTrees", "reify:diffTrees", "reify:retireShallow", "reify:createSparse", "reify:unpack",
