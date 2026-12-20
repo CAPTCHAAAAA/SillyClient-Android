@@ -811,3 +811,133 @@ test("full-fidelity visual CSS and short existing drawer durations remain unchan
   assert.match(source, /duration:\s*toOpen\s*\?\s*90\s*:\s*70\b/);
   assert.doesNotMatch(source, /(?:maxFps|targetFps|streamingFpsLimit)\s*[:=]\s*30\b|duration:\s*260\b|__sc-scrolling/);
 });
+
+test("chat containment drops paint clipping and offscreen freeze exempts toast, popup, and qr popout", async () => {
+  assert.doesNotMatch(source, /#chat\s*\{[^}]*contain:\s*layout style paint/);
+  const result = await page.evaluate(() => {
+    const toast = document.createElement("div");
+    toast.id = "toast-container";
+    toast.innerHTML = '<div class="spinner"></div>';
+    const popup = document.createElement("div");
+    popup.className = "popup";
+    popup.innerHTML = '<div class="rotating"></div>';
+    const qr = document.createElement("div");
+    qr.id = "qr--popout";
+    qr.innerHTML = '<div class="typing_indicator"></div>';
+    document.body.append(toast, popup, qr);
+
+    renderTest.timeout(2000);
+    renderTest.runIdle();
+    const intersection = renderTest.observers.find(o => o.kind === "intersection");
+    const observed = intersection ? Array.from(intersection.targets) : [];
+    return {
+      totalObserved: observed.length,
+      toastObserved: observed.some(el => toast.contains(el)),
+      popupObserved: observed.some(el => popup.contains(el)),
+      qrObserved: observed.some(el => qr.contains(el)),
+      mainSpinnerObserved: observed.some(el => el.classList.contains("spinner") && !toast.contains(el)),
+    };
+  });
+  assert.deepEqual(result, {
+    totalObserved: 1,
+    toastObserved: false,
+    popupObserved: false,
+    qrObserved: false,
+    mainSpinnerObserved: true,
+  });
+});
+
+test("scrollend clears interaction governor immediately without waiting for fallback window", async () => {
+  const result = await page.evaluate(() => {
+    window.dispatchEvent(new Event("scroll"));
+    const duringScroll = SillyClientEngine.state.isInteracting;
+    window.dispatchEvent(new Event("scrollend"));
+    const afterScrollEnd = SillyClientEngine.state.isInteracting;
+    return { duringScroll, afterScrollEnd };
+  });
+  assert.deepEqual(result, { duringScroll: true, afterScrollEnd: false });
+});
+
+test("chameleon busy reporter ignores fast clicks, activates on slow/AI waiting, and clears cleanly", async () => {
+  const result = await page.evaluate(() => {
+    const events = [];
+    window.__scRenderDocumentToken = 7;
+    window.SillyClientRenderBridge = {
+      onColorChanged: () => {},
+      onBusyChanged: (busy, token) => events.push({ busy, token }),
+    };
+    const sendBtn = document.createElement("button");
+    sendBtn.id = "send_but";
+    const stopBtn = document.createElement("button");
+    stopBtn.id = "mes_stop";
+    stopBtn.style.display = "none";
+    document.body.append(sendBtn, stopBtn);
+
+    // 1. Fast click with no loading/generation state -> zero busy flashes
+    sendBtn.click();
+    renderTest.timeout(140);
+    const afterFastClick = events.slice();
+
+    // 2. Click that enters AI generation (#mes_stop shown) -> turns busy on, then off once hidden
+    stopBtn.style.display = "block";
+    sendBtn.click();
+    renderTest.timeout(140);
+    const afterSlowStart = events.slice();
+
+    stopBtn.style.display = "none";
+    renderTest.timeout(240);
+    const afterSlowDone = events.slice();
+
+    return { afterFastClick, afterSlowStart, afterSlowDone };
+  });
+  assert.deepEqual(result, {
+    afterFastClick: [],
+    afterSlowStart: [{ busy: true, token: 7 }],
+    afterSlowDone: [{ busy: true, token: 7 }, { busy: false, token: 7 }],
+  });
+});
+
+test("chameleon busy sync tracks slow API fetch duration and releases immediately on settle", async () => {
+  let releaseRoute;
+  const routeHit = new Promise((resolve) => {
+    page.route("**/api/extensions/install", async (route) => {
+      resolve();
+      await new Promise((r) => { releaseRoute = r; });
+      await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+    });
+  });
+
+  await page.evaluate(() => {
+    window.__scBusyTestEvents = [];
+    window.__scRenderDocumentToken = 9;
+    window.SillyClientRenderBridge = {
+      onColorChanged: () => {},
+      onBusyChanged: (busy, token) => window.__scBusyTestEvents.push({ busy, token }),
+    };
+    const installBtn = document.createElement("button");
+    installBtn.id = "install_ext_btn";
+    document.body.append(installBtn);
+    installBtn.click();
+    window.__scBusyFetchPromise = window.fetch("http://127.0.0.1/api/extensions/install", { method: "POST" });
+  });
+
+  await routeHit;
+  const duringFetch = await page.evaluate(() => {
+    renderTest.timeout(140);
+    return window.__scBusyTestEvents.slice();
+  });
+
+  releaseRoute();
+  const afterFetch = await page.evaluate(async () => {
+    await window.__scBusyFetchPromise;
+    await new Promise((r) => Promise.resolve().then(r));
+    return window.__scBusyTestEvents.slice();
+  });
+
+  await page.unroute("**/api/extensions/install");
+  assert.deepEqual(duringFetch, [{ busy: true, token: 9 }]);
+  assert.deepEqual(afterFetch, [
+    { busy: true, token: 9 },
+    { busy: false, token: 9 },
+  ]);
+});

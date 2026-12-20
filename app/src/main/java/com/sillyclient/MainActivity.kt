@@ -135,10 +135,15 @@ class MainActivity : BridgeActivity() {
     val runtimePaths: RuntimePaths get() = RuntimePaths.from(this)
 
     private val handler = Handler(Looper.getMainLooper())
-    private val topColorPoll: Runnable = Runnable {
-        if (isWebViewVisible) {
+    private var startupColorPollUntilMs = 0L
+    private val topColorPoll: Runnable = object : Runnable {
+        override fun run() {
+            if (!isWebViewVisible) return
             sampleTopColor { c ->
                 if (c != null) applyTopColor(c)
+            }
+            if (android.os.SystemClock.elapsedRealtime() < startupColorPollUntilMs) {
+                handler.postDelayed(this, 500)
             }
         }
     }
@@ -605,6 +610,15 @@ class MainActivity : BridgeActivity() {
                 runOnUiThread {
                     if (isWebViewVisible && renderDocumentCommitState.isCommitted() && token == renderDocumentCommitState.currentToken) {
                         applyTopColor(color)
+                    }
+                }
+            },
+            onBusyChangedListener = { busy, token ->
+                runOnUiThread {
+                    if (!isWebViewVisible) {
+                        topScrimBar.setBusy(false)
+                    } else if (renderDocumentCommitState.isCommitted() && token == renderDocumentCommitState.currentToken) {
+                        topScrimBar.setBusy(busy)
                     }
                 }
             }
@@ -2000,10 +2014,12 @@ class MainActivity : BridgeActivity() {
         chameleonController.applyColor(color, instant)
     }
 
-    /** 探针：页面加载后驱动取色；触控原汁原味响应轻触点击光波与下拉刷新，滑动过程零打扰。 */
+    /** 探针：刚打开实例前 10 秒持续取色确保平滑跟上壁纸与主题渲染，之后自动停止零轮询；触控原汁原味响应轻触点击光波与下拉刷新。 */
     private fun installChameleonProbes() {
         handler.removeCallbacks(topColorPoll)
-        handler.postDelayed(topColorPoll, 600)
+        chameleonController.beginStartupWarmup(10_000L)
+        startupColorPollUntilMs = android.os.SystemClock.elapsedRealtime() + 10_000L
+        handler.postDelayed(topColorPoll, 350)
         chameleonController.setupTouchListener(webView) {
             webView.reload()
             topScrimBar.sweepGloss()
@@ -2082,8 +2098,8 @@ button, .menu_button, .drawer-icon, .inline-drawer-header, .mes_button, .fa-soli
 * { -webkit-tap-highlight-color: rgba(0, 0, 0, 0); }
 /* 聊天滚动到顶/底不再链式带动整页橡皮筋 */
 #chat { overscroll-behavior: contain; }
-/* 滚动与重排隔离：聊天区独立合成，滚动只 repaint 内部 */
-#chat { contain: layout style paint; isolation: isolate; }
+/* 滚动与重排隔离：聊天区保留 layout/style 隔离，移除 paint 避免裁切溢出光晕与浮层 */
+#chat { contain: layout style; isolation: isolate; }
 .mes { contain: layout style; }
 .mes_text { contain: content; }
 /* 视口虚拟化：抽屉里海量角色卡与最近聊天项按需渲染 */
@@ -2091,14 +2107,13 @@ button, .menu_button, .drawer-icon, .inline-drawer-header, .mes_button, .fa-soli
 .recentChat { content-visibility: auto; contain-intrinsic-size: auto 58px; }
 /* 合成层提升：顶栏与输入栏 backdrop-filter 采样可缓存 */
 #top-bar, #send_form { will-change: transform; }
-/* 抽屉/弹窗打开时底层聊天 blur 短路卸载：杜绝双层全屏高斯卷积掉帧 */
-body:has(.drawer-content.openDrawer) #chat,
-body:has(.drawer-content[style*="display: block"]) #chat,
-body:has(.popup[open]) #chat,
-body:has(.popup[opening]) #chat {
+/* 抽屉/弹窗打开时由引擎切换 O(1) 状态类，卸载底层聊天全屏 blur，避免 body:has() 全树重算 */
+body.sc-drawer-open #chat,
+body.sc-drawer-animating #chat {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+.drawer-content { contain: layout style; }
 `;
                     document.head.appendChild(style);
                 } catch(_) {}

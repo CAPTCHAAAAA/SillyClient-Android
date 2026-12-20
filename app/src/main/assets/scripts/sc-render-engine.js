@@ -1,5 +1,5 @@
 /**
- * SillyClient Render Engine v0.2.3
+ * SillyClient Render Engine v0.2.4
  * 位于 SillyTavern 与 WebView/Chromium 之间的深度渲染调度引擎
  *
  * 核心架构组件:
@@ -8,8 +8,8 @@
  * 3. Optional Performance Preset: 消息布局隔离、资源按需渲染与既有抽屉动画
  * 4. Existing Visual Rules: 保持原有样式与动画，包含抽屉打开时既有的聊天毛玻璃规则
  * 5. FrameScheduler: 读写严格分离原子化调度 (Read/Write Phase 严格隔离)
- * 6. Offscreen Animation Freeze: 预设开启时按需观察并挂起视口外动画
- * 7. Zero-Timer Interaction Governor: 手势触控优先调频器 (0 Timer 堆开销)
+ * 6. Offscreen Animation Freeze: 预设开启时按需观察并挂起视口外动画（豁免弹窗/Toast/QR 浮层）
+ * 7. Zero-Timer Interaction Governor: 手势触控优先调频器（支持原生 scrollend + 180ms 回退）
  * 8. Performance Monitor & SC Slate-900 Glass HUD: 极客监控面板与全站微震触感开关
  */
 (function() {
@@ -638,7 +638,7 @@
             #chat {
                 overscroll-behavior: contain;
                 overscroll-behavior-y: contain !important;
-                contain: layout style paint;
+                contain: layout style;
                 isolation: isolate;
                 transform: translateZ(0);
                 will-change: scroll-position;
@@ -657,6 +657,10 @@
             #chat .mes {
                 contain: layout style !important;
             }
+            #chat .mes:not(:nth-last-child(-n+15)) {
+                content-visibility: auto;
+                contain-intrinsic-size: auto 180px;
+            }
             #chat .mes:last-child {
                 transform: translateZ(0);
             }
@@ -669,6 +673,25 @@
                 content-visibility: auto;
                 contain-intrinsic-size: auto 120px;
                 decoding: async !important;
+            }
+            .drawer-content {
+                contain: layout style;
+            }
+            .drawer-content .inline-drawer {
+                content-visibility: auto;
+                contain-intrinsic-size: auto 44px;
+                contain: layout style;
+            }
+            .world_entry {
+                content-visibility: auto;
+                contain-intrinsic-size: auto 84px;
+                contain: layout style;
+            }
+            .extension_block,
+            .regex-script-label {
+                content-visibility: auto;
+                contain-intrinsic-size: auto 48px;
+                contain: layout style;
             }
             .character_select {
                 content-visibility: auto;
@@ -690,14 +713,14 @@
             #chat .katex-display {
                 contain: layout paint;
             }
-            body:has(.drawer-content.openDrawer) #chat,
-            body:has(.drawer-content[style*="display: block"]) #chat,
-            body:has(.popup[open]) #chat,
-            body:has(.popup[opening]) #chat {
+            body.sc-drawer-open #chat,
+            body.sc-drawer-animating #chat,
+            body.sc-drawer-animating .drawer-content.openDrawer {
                 backdrop-filter: none !important;
                 -webkit-backdrop-filter: none !important;
             }
-            .__sc-anim-frozen, .__sc-anim-frozen * {
+            .__sc-anim-frozen:not(#toast-container):not(#toast-container *):not(.popup):not(.popup *):not(#qr--popout):not(#qr--popout *),
+            .__sc-anim-frozen:not(#toast-container):not(#toast-container *):not(.popup):not(.popup *):not(#qr--popout):not(#qr--popout *) * {
                 animation-play-state: paused !important;
             }
         `;
@@ -708,6 +731,38 @@
 
     let drawerPatch = null;
     const drawerAnimations = new Map();
+    const drawerStateListeners = [];
+    let drawerStateFrame = null;
+
+    function syncDrawerOpenBodyClass() {
+        if (disposed || !document.body) return;
+        const hasOpen = !!(
+            document.querySelector('.drawer-content.openDrawer') ||
+            document.querySelector('.popup[open], .popup[opening]')
+        );
+        document.body.classList.toggle('sc-drawer-open', hasOpen);
+    }
+
+    function scheduleDrawerOpenBodySync() {
+        if (disposed || !isPageActive()) return;
+        if (drawerStateFrame !== null) return;
+        drawerStateFrame = requestAnimationFrame(() => {
+            drawerStateFrame = null;
+            syncDrawerOpenBodyClass();
+        });
+    }
+
+    function syncDrawerAnimatingClass() {
+        if (!document.body) return;
+        let hasMainDrawerAnim = false;
+        for (const entry of drawerAnimations.values()) {
+            if (entry.isMainDrawer) {
+                hasMainDrawerAnim = true;
+                break;
+            }
+        }
+        document.body.classList.toggle('sc-drawer-animating', hasMainDrawerAnim);
+    }
 
     function settleDrawerAnimation(entry) {
         entry.animation.onfinish = null;
@@ -716,10 +771,20 @@
         } finally {
             entry.animation.cancel();
             if (drawerAnimations.get(entry.element) === entry) drawerAnimations.delete(entry.element);
+            syncDrawerAnimatingClass();
         }
     }
 
     function installDrawerAnimations() {
+        if (!drawerStateListeners.length && isPageActive()) {
+            listen(document, 'click', (e) => {
+                const target = e.target;
+                if (target instanceof Element && target.closest('.drawer-toggle, .drawer-icon, .drawer-close, .popup, .menu_button')) {
+                    scheduleDrawerOpenBodySync();
+                }
+            }, { passive: true, capture: true }, drawerStateListeners);
+            syncDrawerOpenBodyClass();
+        }
         const jq = window.jQuery;
         if (drawerPatch || !jq || !jq.fn) return;
         const originals = {
@@ -731,20 +796,23 @@
         const patch = { jq, originals, methods: {} };
         drawerPatch = patch;
         window.__scSlideTogglePatched = true;
-        const selector = '.inline-drawer-content';
+        const selector = '.inline-drawer-content, .drawer-content, .userSettingsInnerExpandable';
         const isHidden = element => element.style.display === 'none' ||
             window.getComputedStyle(element).display === 'none';
         const fastAnimate = (element, toOpen, callback) => {
             const previous = drawerAnimations.get(element);
             if (previous) settleDrawerAnimation(previous);
+            const isMainDrawer = element.classList && element.classList.contains('drawer-content');
             let completed = false;
             const complete = () => {
                 if (completed) return;
                 completed = true;
                 if (!toOpen) element.style.display = 'none';
                 if (typeof callback === 'function') callback.call(element);
+                if (isMainDrawer) scheduleDrawerOpenBodySync();
             };
             if (toOpen) element.style.display = 'block';
+            if (isMainDrawer) scheduleDrawerOpenBodySync();
             try {
                 if (element.animate) {
                     const animation = element.animate(toOpen ? [
@@ -756,10 +824,16 @@
                     ], {
                         duration: toOpen ? 90 : 70,
                         easing: toOpen ? 'cubic-bezier(0.12, 0.98, 0.24, 1)' : 'cubic-bezier(0.4, 0, 1, 1)',
-                        fill: 'forwards'
+                        fill: 'none'
                     });
-                    drawerAnimations.set(element, { element, animation, complete });
-                    if (!toOpen) animation.onfinish = complete;
+                    const entry = { element, animation, complete, isMainDrawer };
+                    drawerAnimations.set(element, entry);
+                    syncDrawerAnimatingClass();
+                    animation.onfinish = () => {
+                        if (drawerAnimations.get(element) === entry) drawerAnimations.delete(element);
+                        syncDrawerAnimatingClass();
+                        complete();
+                    };
                     if (toOpen) complete();
                     return;
                 }
@@ -795,13 +869,22 @@
             }
             window.__scSlideTogglePatched = false;
         }
+        if (drawerStateFrame !== null) {
+            cancelAnimationFrame(drawerStateFrame);
+            drawerStateFrame = null;
+        }
+        for (const remove of drawerStateListeners.splice(0)) remove();
         settleOwnedDrawerAnimations();
+        if (document.body) {
+            document.body.classList.remove('sc-drawer-open', 'sc-drawer-animating');
+        }
     }
 
     function settleOwnedDrawerAnimations() {
         for (const entry of Array.from(drawerAnimations.values())) {
             try { settleDrawerAnimation(entry); } catch(_) {}
         }
+        syncDrawerAnimatingClass();
     }
 
     // ========================================================
@@ -857,8 +940,9 @@
                 try { settleDrawerAnimation(entry); } catch(_) {}
             }
         }
+        const isExemptPopupAnim = (el) => !!(el && el.closest && el.closest('#toast-container, .popup, #qr--popout'));
         for (const element of observedAnimations) {
-            if (!element.isConnected || !element.matches('.spinner, .rotating, .typing_indicator')) {
+            if (!element.isConnected || !element.matches('.spinner, .rotating, .typing_indicator') || isExemptPopupAnim(element)) {
                 animObserver.unobserve(element);
                 observedAnimations.delete(element);
                 frozenElements.delete(element);
@@ -867,9 +951,11 @@
         }
         const candidates = document.querySelectorAll('.spinner, .rotating, .typing_indicator');
         for (let i = 0; i < candidates.length; i++) {
-            if (!observedAnimations.has(candidates[i])) {
-                animObserver.observe(candidates[i]);
-                observedAnimations.add(candidates[i]);
+            const candidate = candidates[i];
+            if (isExemptPopupAnim(candidate)) continue;
+            if (!observedAnimations.has(candidate)) {
+                animObserver.observe(candidate);
+                observedAnimations.add(candidate);
             }
         }
         engineState.frozenAnimCount = frozenElements.size;
@@ -919,6 +1005,11 @@
                 startAnimationScan();
             } else {
                 pauseAnimationScan();
+                if (drawerStateFrame !== null) {
+                    cancelAnimationFrame(drawerStateFrame);
+                    drawerStateFrame = null;
+                }
+                for (const remove of drawerStateListeners.splice(0)) remove();
                 settleOwnedDrawerAnimations();
             }
         } else {
@@ -933,14 +1024,18 @@
     }
 
     // ========================================================
-    // 8. 交互优先调频器 (Zero-Timer Interaction Governor)
+    // 8. 交互优先调频器 (Zero-Timer Interaction Governor + scrollend)
     // ========================================================
     let lastInteractionTimestamp = 0;
     const interactionListeners = [];
+    const supportsScrollEnd = 'onscrollend' in window;
     function notifyInteraction() {
         if (!isPageActive()) return;
         lastInteractionTimestamp = performance.now();
         engineState.isInteracting = true;
+    }
+    function notifyScrollEnd() {
+        engineState.isInteracting = false;
     }
     function isCurrentlyInteracting() {
         if (!engineState.isInteracting) return false;
@@ -961,6 +1056,270 @@
         listen(window, 'touchstart', notifyInteraction, { passive: true, capture: true }, interactionListeners);
         listen(window, 'touchmove', notifyInteraction, { passive: true }, interactionListeners);
         listen(window, 'scroll', notifyInteraction, { passive: true, capture: true }, interactionListeners);
+        if (supportsScrollEnd) {
+            listen(window, 'scrollend', notifyScrollEnd, { passive: true, capture: true }, interactionListeners);
+        }
+    }
+
+    // ========================================================
+    // 8.5 CHAMELEON WAITING SYNC (顶部泛白范围与真实等待时间 100% 同步)
+    // ========================================================
+    const BUSY_IGNORED_URL_RE = /\.(?:png|jpe?g|webp|gif|svg|ico|css|m?js|woff2?|ttf|otf|map|mp3|wav|ogg)(?:$|\?)/i;
+    const BUSY_SILENT_API_RE = /\/(?:csrf-token|version|status|ping|heartbeat|log|logs|settings\/save|chats\/save|user\/ping|probe)(?:$|\?|\/)/i;
+    const BUSY_PRIORITY_API_RE = /\/api\/(?:extensions|chats|characters|worldinfo|backgrounds|backends|openai|anthropic|google|plugins|presets|content|sprites|assets|themes)\b/i;
+
+    let busyReported = false;
+    let busyGraceTimer = null;
+    let busyWatchTimer = null;
+    let busyAutoClearTimer = null;
+    let busyClickTimer = null;
+    let lastUserActionAt = 0;
+    let busyNetworkInstalled = false;
+    const activeBusyRequests = new Set();
+    const busyListeners = [];
+
+    function isElementShown(el) {
+        if (!el || !el.isConnected) return false;
+        if (el.classList && el.classList.contains('displayNone')) return false;
+        if (el.style && el.style.display === 'none') return false;
+        try {
+            const cs = window.getComputedStyle(el);
+            return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function isPreloaderVisible() {
+        const preloader = document.getElementById('preloader') || document.querySelector('.preloader');
+        return isElementShown(preloader);
+    }
+
+    function isTavernActivelyBusy() {
+        // 实例启动遮罩期间禁止拉亮顶部泛白光晕，避免取色未完成时出现突兀泛白
+        if (isPreloaderVisible()) return false;
+        if (activeBusyRequests.size > 0) return true;
+        const stopBtn = document.getElementById('mes_stop') || document.getElementById('abort_button');
+        if (isElementShown(stopBtn)) return true;
+        if (document.body && (document.body.classList.contains('loading') || document.body.style.cursor === 'wait')) return true;
+        return false;
+    }
+
+    function reportBusy(active) {
+        const next = !!active;
+        if (busyReported === next) return;
+        busyReported = next;
+        try {
+            if (window.SillyClientRenderBridge && window.SillyClientRenderBridge.onBusyChanged) {
+                window.SillyClientRenderBridge.onBusyChanged(next, window.__scRenderDocumentToken || 0);
+            }
+        } catch (_) {}
+    }
+
+    function clearBusyTimers() {
+        if (busyGraceTimer !== null) { clearTimeout(busyGraceTimer); busyGraceTimer = null; }
+        if (busyWatchTimer !== null) { clearTimeout(busyWatchTimer); busyWatchTimer = null; }
+        if (busyAutoClearTimer !== null) { clearTimeout(busyAutoClearTimer); busyAutoClearTimer = null; }
+        if (busyClickTimer !== null) { clearTimeout(busyClickTimer); busyClickTimer = null; }
+    }
+
+    function clearTrackedRequests() {
+        for (const req of Array.from(activeBusyRequests)) {
+            if (req.safetyTimer !== null) clearTimeout(req.safetyTimer);
+            activeBusyRequests.delete(req);
+        }
+    }
+
+    function stopBusyMonitor() {
+        clearBusyTimers();
+        clearTrackedRequests();
+        reportBusy(false);
+    }
+
+    function scheduleBusyWatch(startedAt) {
+        if (!isPageActive()) {
+            stopBusyMonitor();
+            return;
+        }
+        if (busyWatchTimer !== null) clearTimeout(busyWatchTimer);
+        busyWatchTimer = setTimeout(() => {
+            busyWatchTimer = null;
+            if (!isPageActive()) {
+                stopBusyMonitor();
+                return;
+            }
+            if (isTavernActivelyBusy() && performance.now() - startedAt < 120000) {
+                scheduleBusyWatch(startedAt);
+            } else {
+                if (busyGraceTimer !== null) { clearTimeout(busyGraceTimer); busyGraceTimer = null; }
+                reportBusy(false);
+            }
+        }, 240);
+    }
+
+    function requestBusySync(graceMs) {
+        if (!isPageActive()) return;
+        if (busyReported) {
+            scheduleBusyWatch(performance.now());
+            return;
+        }
+        if (busyGraceTimer !== null) return;
+        const startedAt = performance.now();
+        busyGraceTimer = setTimeout(() => {
+            busyGraceTimer = null;
+            if (!isPageActive()) return;
+            if (isTavernActivelyBusy()) {
+                reportBusy(true);
+                scheduleBusyWatch(startedAt);
+            }
+        }, graceMs);
+    }
+
+    function extractRequestUrl(input) {
+        try {
+            if (typeof input === 'string') return input;
+            if (input && typeof input.url === 'string') return input.url;
+        } catch (_) {}
+        return '';
+    }
+
+    function shouldTrackBusyUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        if (isPreloaderVisible()) return false;
+        // 用户尚未产生过主动交互前（实例冷启动加载期），不追踪后台初始化 API
+        if (lastUserActionAt === 0) return false;
+        if (BUSY_IGNORED_URL_RE.test(url)) return false;
+        if (BUSY_SILENT_API_RE.test(url)) return false;
+        const recentUserAction = performance.now() - lastUserActionAt <= 1500;
+        if (recentUserAction) return true;
+        return BUSY_PRIORITY_API_RE.test(url);
+    }
+
+    function trackPendingRequest(url) {
+        if (!isPageActive() || !shouldTrackBusyUrl(url)) return null;
+        const entry = { safetyTimer: null };
+        const release = () => {
+            if (!activeBusyRequests.has(entry)) return;
+            activeBusyRequests.delete(entry);
+            if (entry.safetyTimer !== null) {
+                clearTimeout(entry.safetyTimer);
+                entry.safetyTimer = null;
+            }
+            if (!isTavernActivelyBusy()) {
+                if (busyGraceTimer !== null) { clearTimeout(busyGraceTimer); busyGraceTimer = null; }
+                if (busyWatchTimer !== null) { clearTimeout(busyWatchTimer); busyWatchTimer = null; }
+                reportBusy(false);
+            }
+        };
+        activeBusyRequests.add(entry);
+        // 90s 单请求兜底，防止异常挂起请求永久保持顶部泛白
+        entry.safetyTimer = setTimeout(release, 90000);
+        // 140ms 宽限期：瞬间完成的普通请求零闪烁，真实慢等待立即可见且与耗时同步
+        requestBusySync(140);
+        return release;
+    }
+
+    function installBusyNetworkObserver() {
+        if (busyNetworkInstalled || disposed) return;
+        busyNetworkInstalled = true;
+
+        if (typeof window.fetch === 'function') {
+            const origFetch = window.fetch;
+            const observedFetch = function(input) {
+                const promise = origFetch.apply(this, arguments);
+                try {
+                    const release = trackPendingRequest(extractRequestUrl(input));
+                    if (release && promise && typeof promise.then === 'function') {
+                        promise.then(release, release);
+                    }
+                } catch (_) {}
+                return promise;
+            };
+            window.fetch = observedFetch;
+            patchRestorers.push(() => {
+                if (window.fetch === observedFetch) window.fetch = origFetch;
+                busyNetworkInstalled = false;
+            });
+        }
+
+        if (window.XMLHttpRequest && XMLHttpRequest.prototype) {
+            const proto = XMLHttpRequest.prototype;
+            const origOpen = proto.open;
+            const origSend = proto.send;
+            const observedOpen = function(method, url) {
+                try { this.__scBusyUrl = typeof url === 'string' ? url : String(url || ''); } catch (_) {}
+                return origOpen.apply(this, arguments);
+            };
+            const observedSend = function() {
+                try {
+                    const release = trackPendingRequest(this.__scBusyUrl || '');
+                    if (release) {
+                        const done = () => {
+                            this.removeEventListener('loadend', done);
+                            release();
+                        };
+                        this.addEventListener('loadend', done);
+                    }
+                } catch (_) {}
+                return origSend.apply(this, arguments);
+            };
+            proto.open = observedOpen;
+            proto.send = observedSend;
+            patchRestorers.push(() => {
+                if (proto.open === observedOpen) proto.open = origOpen;
+                if (proto.send === observedSend) proto.send = origSend;
+            });
+        }
+    }
+
+    function handleBusyUserClick(e) {
+        if (!isPageActive()) return;
+        const raw = e.target;
+        if (!raw || !(raw instanceof Element)) return;
+        if (raw.closest('#abort_button, #mes_stop')) {
+            stopBusyMonitor();
+            return;
+        }
+        lastUserActionAt = performance.now();
+        const clickAt = lastUserActionAt;
+        // 兜底感知：无网络请求但触发了重渲染/AI 生成按钮时也能同步泛白
+        if (busyClickTimer !== null) clearTimeout(busyClickTimer);
+        busyClickTimer = setTimeout(() => {
+            busyClickTimer = null;
+            if (!isPageActive()) return;
+            const elapsed = performance.now() - clickAt;
+            if (isTavernActivelyBusy()) {
+                reportBusy(true);
+                scheduleBusyWatch(clickAt);
+            } else if (elapsed > 240) {
+                reportBusy(true);
+                if (busyAutoClearTimer !== null) clearTimeout(busyAutoClearTimer);
+                busyAutoClearTimer = setTimeout(() => {
+                    busyAutoClearTimer = null;
+                    if (!isTavernActivelyBusy()) reportBusy(false);
+                }, 420);
+            }
+        }, 140);
+    }
+
+    function handleBusyUserKeydown(e) {
+        if (!isPageActive()) return;
+        if (e && e.key === 'Enter' && !e.shiftKey) {
+            lastUserActionAt = performance.now();
+            requestBusySync(140);
+        }
+    }
+
+    function syncBusyListeners() {
+        if (disposed || !isPageActive()) {
+            for (const remove of busyListeners.splice(0)) remove();
+            stopBusyMonitor();
+            return;
+        }
+        installBusyNetworkObserver();
+        if (busyListeners.length) return;
+        listen(document, 'click', handleBusyUserClick, { passive: true, capture: true }, busyListeners);
+        listen(document, 'keydown', handleBusyUserKeydown, { passive: true, capture: true }, busyListeners);
     }
 
     // ========================================================
@@ -1320,6 +1679,7 @@
         cancelHudTransition();
         chameleonEngine.pause();
         syncPerformancePreset();
+        syncBusyListeners();
         engineState.isInteracting = false;
         if (hudElement) {
             hudElement.style.display = engineState.hudVisible ? 'block' : 'none';
@@ -1340,6 +1700,7 @@
         resourcesActive = true;
         startChameleon();
         syncPerformancePreset();
+        syncBusyListeners();
         if (scheduler.readQueue.length || scheduler.writeQueue.length) scheduler.schedule();
         startDiagnostics();
     }
@@ -1375,15 +1736,17 @@
     // 10. UNIFIED ENGINE NAMESPACE
     // ========================================================
     window.SillyClientEngine = {
-        version: '0.2.3',
+        version: '0.2.6',
         state: engineState,
         scheduler: scheduler,
         batcher: streamingBatcher,
         chameleon: chameleonEngine,
+        setBusy: reportBusy,
         haptic: window.__scHaptic,
         toggleHud: window.__scTogglePerfHud,
         dispose: dispose
     };
     syncPerformancePreset();
+    syncBusyListeners();
 })();
 

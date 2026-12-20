@@ -40,9 +40,9 @@ class CompanionPresetTransaction internal constructor(
 
 object CompanionPresetInstaller {
     const val BUNDLE_ID = "sc-bordeaux"
-    const val REVISION = 3
+    const val REVISION = 5
 
-    private const val THEME_HASH = "8253F83DA43971F489A48CDD94F1050A3DD3BABDA0772C1AA5D85300029544F2"
+    private const val THEME_HASH = "8CD2106FB4CDB4083BDE12747B3E9EDDC6995F4EB68F02CF46B044C5E2765FD4"
     private const val WALLPAPER_HASH = "FA17565F1A3CB8AC6FB4F55E3D8FFE2A8200CC1AC60B9C38DEF2D225938E187E"
     private const val THEME_SOURCE = "themes/SC Bordeaux.json"
     private const val WALLPAPER_SOURCE = "wallpaper/sillyclient-bg-8k.jpg"

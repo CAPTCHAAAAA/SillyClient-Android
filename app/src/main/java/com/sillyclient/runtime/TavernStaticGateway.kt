@@ -2,20 +2,30 @@ package com.sillyclient.runtime
 
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.io.InputStream
 
-/** 每个服务会话只解析一次启动目录；文件内容及路径归属仍逐次检查。 */
+/** 每个服务会话只解析一次启动目录；文件内容及路径归属仍逐次检查，不可变静态资源走内存 LRU 加速。 */
 class TavernStaticGateway(serverDir: File) {
     private val roots = runCatching {
         val server = serverDir.canonicalFile
         listOf(server.resolve("public"), server.resolve("data/default-user"), server.resolve("data"))
     }.getOrDefault(emptyList())
 
-    internal data class Resource(val input: FileInputStream, val extension: String, val userData: Boolean)
+    internal data class Resource(val input: InputStream, val extension: String, val userData: Boolean)
+
+    private data class CacheEntry(val bytes: ByteArray, val lastModified: Long, val length: Long)
+
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {}
+    private var cacheBytes: Long = 0L
 
     companion object {
+        private const val MAX_CACHE_BYTES = 16L * 1024L * 1024L
+        private const val MAX_ENTRY_BYTES = 512L * 1024L
         private val MIME_MAP = mapOf(
             "js" to "application/javascript",
             "mjs" to "application/javascript",
@@ -115,6 +125,38 @@ class TavernStaticGateway(serverDir: File) {
                 val userData = index != 0
                 val extension = file.extension.lowercase()
                 if (userData && extension == "json") return null
+                val canCache = !userData && extension != "html" && extension != "htm" && extension != "json"
+                if (canCache) {
+                    val mtime = file.lastModified()
+                    val len = file.length()
+                    if (len in 1..MAX_ENTRY_BYTES) {
+                        val cacheKey = file.path
+                        val cached = synchronized(cacheLock) {
+                            val entry = cache[cacheKey]
+                            if (entry != null && entry.lastModified == mtime && entry.length == len) entry else null
+                        }
+                        if (cached != null) {
+                            if (!isCurrent()) return null
+                            return Resource(ByteArrayInputStream(cached.bytes), extension, false)
+                        }
+                        val bytes = file.readBytes()
+                        if (!isCurrent()) return null
+                        if (bytes.size.toLong() == len) {
+                            synchronized(cacheLock) {
+                                val prev = cache.put(cacheKey, CacheEntry(bytes, mtime, len))
+                                if (prev != null) cacheBytes -= prev.bytes.size
+                                cacheBytes += bytes.size
+                                val it = cache.entries.iterator()
+                                while (cacheBytes > MAX_CACHE_BYTES && it.hasNext()) {
+                                    val eldest = it.next()
+                                    cacheBytes -= eldest.value.bytes.size
+                                    it.remove()
+                                }
+                            }
+                        }
+                        return Resource(ByteArrayInputStream(bytes), extension, false)
+                    }
+                }
                 val input = FileInputStream(file)
                 // 文件打开期间可能已经停止、重启或切换实例。
                 if (!isCurrent()) {

@@ -12,7 +12,8 @@ import android.widget.Toast
 class RenderEngineManager(
     private val context: Context,
     private val hapticController: HapticController,
-    private val onColorChangedListener: (Int, Long) -> Unit
+    private val onColorChangedListener: (Int, Long) -> Unit,
+    private val onBusyChangedListener: (Boolean, Long) -> Unit = { _, _ -> }
 ) {
     private var cachedScript: String? = null
     private var settings = RenderSettings.create()
@@ -123,6 +124,12 @@ class RenderEngineManager(
         fun onColorChanged(color: Int, token: Long) {
             if (!isCurrentDocument(token)) return
             onColorChangedListener(color, token)
+        }
+
+        @JavascriptInterface
+        fun onBusyChanged(busy: Boolean, token: Long) {
+            if (!isCurrentDocument(token)) return
+            onBusyChangedListener(busy, token)
         }
     }
 }

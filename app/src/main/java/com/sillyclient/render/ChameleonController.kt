@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Handler
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.ViewConfiguration
@@ -34,6 +35,7 @@ class ChameleonController(
     private var currentInstanceId: String? = null
     private val oneShotSampleGate = ChameleonSampleGate()
     private var sampleGeneration = 0L
+    private var startupWarmupUntilMs = 0L
     private var nextPixelCopyId = 0L
     private var pixelCopyInFlight: PixelCopyFlight? = null
     private var pixelCopyPending: PixelCopyRequest? = null
@@ -92,7 +94,16 @@ class ChameleonController(
         }
     }
 
+    fun beginStartupWarmup(durationMs: Long = 10_000L) {
+        startupWarmupUntilMs = SystemClock.elapsedRealtime() + durationMs.coerceAtLeast(0L)
+        oneShotSampleGate.reset()
+    }
+
+    private fun isInStartupWarmup(): Boolean =
+        startupWarmupUntilMs > 0L && SystemClock.elapsedRealtime() < startupWarmupUntilMs
+
     fun reset() {
+        startupWarmupUntilMs = 0L
         invalidateSamples()
         lastAppliedColor = null
     }
@@ -110,7 +121,7 @@ class ChameleonController(
         context.generation == sampleGeneration &&
             context.instanceId == currentInstanceId &&
             isColorExtractionEnabled &&
-            oneShotSampleGate.canSample(colorExtractionMode) &&
+            (isInStartupWarmup() || oneShotSampleGate.canSample(colorExtractionMode)) &&
             isSampleDocumentCommitted() &&
             isWebViewVisible() &&
             context.webView.isShown
@@ -153,7 +164,7 @@ class ChameleonController(
             onResult(null)
             return
         }
-        if (!oneShotSampleGate.canSample(colorExtractionMode)) {
+        if (!isInStartupWarmup() && !oneShotSampleGate.canSample(colorExtractionMode)) {
             onResult(null)
             return
         }
@@ -259,7 +270,7 @@ class ChameleonController(
         source: ChameleonSampleGate.Source = ChameleonSampleGate.Source.CSS_FALLBACK
     ) {
         val acceptedColor = color?.takeIf { it != 0 && isCurrent(request.context) }
-        if (acceptedColor != null) {
+        if (acceptedColor != null && !isInStartupWarmup()) {
             oneShotSampleGate.record(colorExtractionMode, acceptedColor, source)
         }
         runCatching { request.onResult(acceptedColor) }
