@@ -7,7 +7,7 @@ import java.nio.file.StandardCopyOption
 
 /** Prepares and exposes the offline isomorphic-git runtime bridge for Node server processes. */
 object BundledGitBridge {
-    private const val REVISION = "git-bridge-v2-20261208"
+    private const val REVISION = "git-bridge-v3-20261220"
     private val ASSET_FILES = listOf(
         "isomorphic-git.cjs",
         "isomorphic-git-http-node.cjs",

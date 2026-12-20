@@ -13,14 +13,33 @@ object StartupReadinessPolicy {
     const val PROBE_TIMEOUT_MILLIS: Int = 2_000
     const val BASE_TIMEOUT_MILLIS: Long = 120_000L
     const val MAX_TIMEOUT_MILLIS: Long = 180_000L
+    const val COMPILING_MAX_TIMEOUT_MILLIS: Long = 240_000L
     const val ACTIVITY_GRACE_MILLIS: Long = 30_000L
+
+    private val COMPILING_HINT = Regex(
+        "Compiling frontend libraries|Collecting and creating stats|webpack|Building frontend",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isCompilingPhase(recentOutput: String?): Boolean =
+        !recentOutput.isNullOrBlank() && COMPILING_HINT.containsMatchIn(recentOutput)
 
     fun isTimedOut(
         startedNanos: Long,
         nowNanos: Long,
         lastOutputNanos: Long
+    ): Boolean = isTimedOut(startedNanos, nowNanos, lastOutputNanos, compiling = false)
+
+    fun isTimedOut(
+        startedNanos: Long,
+        nowNanos: Long,
+        lastOutputNanos: Long,
+        compiling: Boolean
     ): Boolean {
         val elapsedMillis = TimeUnit.NANOSECONDS.toMillis((nowNanos - startedNanos).coerceAtLeast(0L))
+        if (compiling) {
+            return elapsedMillis >= COMPILING_MAX_TIMEOUT_MILLIS
+        }
         if (elapsedMillis >= MAX_TIMEOUT_MILLIS) return true
         if (elapsedMillis < BASE_TIMEOUT_MILLIS) return false
         val silentMillis = TimeUnit.NANOSECONDS.toMillis((nowNanos - lastOutputNanos).coerceAtLeast(0L))

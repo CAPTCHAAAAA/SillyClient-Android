@@ -15,6 +15,7 @@ class InstanceInstaller(
     private val dependenciesComplete: (File) -> Boolean = { File(it, "node_modules").isDirectory },
     private val dependenciesDiagnosis: (File) -> String = { "node_modules 缺失或依赖不完整" },
     private val dependencyFailureReason: () -> String? = { null },
+    private val extractFailureReason: () -> String? = { null },
     private val removeStaging: (File, File, File, () -> Unit) -> Boolean = { directory, root, _, verify ->
         verify()
         ManagedFiles.deleteDirectory(directory, root)
@@ -62,7 +63,9 @@ class InstanceInstaller(
         requireEmptyOrMissing(target)
         val originalTarget = if (exists(target)) attributes(target) else null
         val parent = requireNotNull(target.absoluteFile.parentFile) { "Instance has no parent directory" }
-        check(parent.isDirectory || parent.mkdirs()) { "Could not create the installation parent directory" }
+        check(parent.isDirectory || parent.mkdirs()) {
+            "无法创建实例存放目录（存储权限可能已失效、目录只读或外部存储不可用），请前往设置重新选择实例存放文件夹后重试"
+        }
         val root = installLocations?.allowedRootFor(target) ?: serversRoot
         require(ManagedFiles.isWithin(target, root)) { "Installation parent changed; existing files were preserved" }
         sweepStaleStaging(parent)
@@ -98,8 +101,15 @@ class InstanceInstaller(
         var committed = false
         var failure: Throwable? = null
         try {
-            check(extract(staging) && File(staging, "server.js").isFile &&
-                ManagedFiles.isWithin(File(staging, "server.js"), staging)) { "Source extraction failed" }
+            val extracted = extract(staging)
+            val hasServerJs = File(staging, "server.js").isFile &&
+                ManagedFiles.isWithin(File(staging, "server.js"), staging)
+            if (!extracted || !hasServerJs) {
+                val detail = extractFailureReason()?.takeIf { it.isNotBlank() }
+                    ?: if (extracted && !hasServerJs) "压缩包内缺少 server.js" else null
+                val msg = if (detail != null) "Source extraction failed ($detail)" else "Source extraction failed"
+                throw IllegalStateException(msg)
+            }
             requireOwned(staging)
             ensureActive()
             prepareDependencies(staging, ensureActive, installDependencies, commit)

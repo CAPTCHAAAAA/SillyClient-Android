@@ -146,4 +146,35 @@ class V1155HardeningTest {
         assertTrue(msg.contains("Still compiling bundle"))
         assertFalse(msg.contains("/storage/emulated/0/SillyClient"))
     }
+
+    @Test
+    fun startupReadinessPolicyExtendsBudgetDuringSilentFrontendCompilation() {
+        val sec = 1_000_000_000L
+        val t0 = 1_000_000L
+        assertTrue(StartupReadinessPolicy.isCompilingPhase("Collecting and creating stats for user: default-user\nCompiling frontend libraries..."))
+        assertFalse(StartupReadinessPolicy.isCompilingPhase("Starting server"))
+        // Silent for 90s at elapsed=130s: normal phase times out, compiling phase stays alive up to 240s
+        assertTrue(StartupReadinessPolicy.isTimedOut(t0, t0 + 130 * sec, t0 + 40 * sec, compiling = false))
+        assertFalse(StartupReadinessPolicy.isTimedOut(t0, t0 + 130 * sec, t0 + 40 * sec, compiling = true))
+        assertFalse(StartupReadinessPolicy.isTimedOut(t0, t0 + 239 * sec, t0 + 40 * sec, compiling = true))
+        assertTrue(StartupReadinessPolicy.isTimedOut(t0, t0 + 240 * sec, t0 + 40 * sec, compiling = true))
+    }
+
+    @Test
+    fun npmFailureCapturesTlsNetworkErrorsAndDiagnosticTags() {
+        val tlsFailure = NpmFailure()
+        tlsFailure.accept("npm error code UNABLE_TO_VERIFY_LEAF_SIGNATURE")
+        assertTrue(tlsFailure.networkFailure)
+        assertEquals("UNABLE_TO_VERIFY_LEAF_SIGNATURE", tlsFailure.lastErrorCode)
+
+        val spaceFailure = NpmFailure()
+        spaceFailure.accept("npm error errno -28")
+        spaceFailure.accept("npm error nospc ENOSPC: no space left on device")
+        assertFalse(spaceFailure.networkFailure)
+        assertEquals("ENOSPC", spaceFailure.lastErrorCode)
+
+        val tagFailure = NpmFailure()
+        tagFailure.accept("npm error syscall spawn")
+        assertEquals("syscall spawn", tagFailure.lastErrorTag)
+    }
 }

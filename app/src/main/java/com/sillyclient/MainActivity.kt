@@ -285,6 +285,7 @@ class MainActivity : BridgeActivity() {
     }
 
     @Volatile private var lastDependencyFailureReason: String? = null
+    @Volatile private var lastExtractFailureReason: String? = null
     private val serverOomDetected = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private var tavernAuthHost: String? = null
     private var tavernAuthUsername: String? = null
@@ -2336,6 +2337,7 @@ body:has(.popup[opening]) #chat {
 
     /** 解压本地 zip 文件到目标目录。自动检测 GitHub zipball 格式(有内层单一包裹目录)并平铺。 */
     private fun extractLocalZip(zipFile: File, destDir: File): Boolean {
+        lastExtractFailureReason = null
         destDir.mkdirs()
         return try {
             val entryCount = com.sillyclient.runtime.SourceArchive.extract(
@@ -2356,10 +2358,24 @@ body:has(.popup[opening]) #chat {
                     copyBaseRuntimeExcludingData(baseInstance, destDir)
                 }
             }
-            File(destDir, "server.js").exists()
+            val ok = File(destDir, "server.js").exists()
+            if (!ok) {
+                lastExtractFailureReason = "压缩包内缺少 server.js"
+            }
+            ok
         } catch (error: CancellationException) {
             throw error
         } catch (e: Exception) {
+            val raw = e.message.orEmpty()
+            lastExtractFailureReason = when {
+                raw.contains("ENOSPC", ignoreCase = true) || raw.contains("No space left", ignoreCase = true) ->
+                    "存储空间不足 (ENOSPC)"
+                e is java.util.zip.ZipException || raw.contains("zip", ignoreCase = true) ->
+                    "压缩包损坏 (${e.javaClass.simpleName})"
+                raw.contains("EACCES", ignoreCase = true) || raw.contains("EPERM", ignoreCase = true) ->
+                    "目录写入权限不足 (${e.javaClass.simpleName})"
+                else -> e.javaClass.simpleName
+            }
             android.util.Log.e(TAG, "extractLocalZip", e)
             appendLog("[ERR] Source extraction failed: ${e.message}")
             false
@@ -2484,7 +2500,16 @@ body:has(.popup[opening]) #chat {
 
     /** (lockKey, archiveFile) of the bundled dependency archive, materialized on demand. */
     private fun bundledDependencyArchive(paths: RuntimePaths, ensureActive: () -> Unit): Pair<String, File>? {
-        bundledArchives.awaitReady(ensureActive)
+        try {
+            bundledArchives.awaitReady(ensureActive)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: IllegalStateException) {
+            // Bundled dependency archive / webpack seed is best-effort optimization;
+            // never abort instance launch or creation when materialization fails (#36).
+            runtimeDiagnostic("bundled.archives.unavailable type=${error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName}")
+            return null
+        }
         val archive = File(paths.tarvenHome, "dependency-archives")
             .listFiles { file -> file.isFile && DEPENDENCY_ARCHIVE_NAME.matches(file.name) }
             ?.maxByOrNull { it.lastModified() } ?: return null
@@ -2594,6 +2619,7 @@ body:has(.popup[opening]) #chat {
         paths.serversDir, paths.installLocations, ::instanceDependenciesComplete,
         dependenciesDiagnosis = { DependencyInstaller.diagnoseRequiredPackages(it) },
         dependencyFailureReason = { lastDependencyFailureReason },
+        extractFailureReason = { lastExtractFailureReason },
         removeStaging = { directory, root, marker, verifyIdentity ->
             val operation = operations.context() ?: error("Missing installation cleanup operation")
             val interrupted = Thread.interrupted()
@@ -3187,7 +3213,12 @@ body:has(.popup[opening]) #chat {
         var nextLog = started + TimeUnit.SECONDS.toNanos(5)
         val readiness = TavernReadiness(timeoutMillis = com.sillyclient.runtime.StartupReadinessPolicy.PROBE_TIMEOUT_MILLIS)
         var lastProbe: TavernReadiness.Result? = null
-        while (!com.sillyclient.runtime.StartupReadinessPolicy.isTimedOut(started, System.nanoTime(), lastOutputNanos.get())) {
+        while (!com.sillyclient.runtime.StartupReadinessPolicy.isTimedOut(
+            started,
+            System.nanoTime(),
+            lastOutputNanos.get(),
+            compiling = process.isAlive && com.sillyclient.runtime.StartupReadinessPolicy.isCompilingPhase(recentOutputProvider())
+        )) {
             operations.ensureCurrent(operation)
             if (process.isAlive) {
                 val result = readiness.probe(url)

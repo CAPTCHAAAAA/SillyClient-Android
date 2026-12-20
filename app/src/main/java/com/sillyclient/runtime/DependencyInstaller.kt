@@ -121,7 +121,7 @@ class DependencyInstaller(
                         log("[npm] Registry $registry network failure (${failure.lastErrorCode ?: "NETWORK"}); falling back to ${REGISTRIES[index + 1]} (cache preserved)")
                         break
                     }
-                    val detail = failure.lastErrorCode?.let { " ($it)" } ?: ""
+                    val detail = (failure.lastErrorCode ?: failure.lastErrorTag)?.let { " ($it)" } ?: ""
                     val reason = when {
                         failure.networkFailure ->
                             "依赖下载网络失败$detail，已尝试镜像源与官方 npm 源；请检查网络或代理后重试（已下载缓存已保留）"
@@ -154,8 +154,10 @@ class DependencyInstaller(
         internal val REGISTRIES = listOf("https://registry.npmmirror.com", "https://registry.npmjs.org")
         internal val SUBCOMMANDS = setOf("install", "ci")
         private val NETWORK_ERROR = Regex(
-            "^npm (?:error|ERR!) code (?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|" +
-                "ERR_SOCKET_TIMEOUT|FETCH_ERROR|E403|E404|E408|E429|E502|E503|E504|ECONNABORTED|ENETUNREACH)$",
+            "^npm (?:error|ERR!) code (?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|EAI_NONAME|ENOTFOUND|" +
+                "EHOSTUNREACH|ERR_SOCKET_TIMEOUT|ERR_STREAM_PREMATURE_CLOSE|ERR_TLS_CERT_ALTNAME_INVALID|" +
+                "UNABLE_TO_VERIFY_LEAF_SIGNATURE|CERT_HAS_EXPIRED|DEPTH_ZERO_SELF_SIGNED_CERT|" +
+                "FETCH_ERROR|E403|E404|E408|E429|E500|E502|E503|E504|ECONNABORTED|ENETUNREACH|EPIPE)$",
             RegexOption.IGNORE_CASE
         )
 
@@ -262,18 +264,46 @@ internal class NpmFailure {
         private set
     var lastErrorCode: String? = null
         private set
+    var lastErrorTag: String? = null
+        private set
     private var usageError = false
     private var lockMismatch = false
 
     @Synchronized
     fun accept(line: String) {
-        if (DependencyInstaller.isNetworkFailure(line)) networkFailure = true
-        val message = ERROR_LINE.matchEntire(line.trim())?.groupValues?.get(1) ?: return
+        val trimmed = line.trim()
+        if (DependencyInstaller.isNetworkFailure(trimmed)) networkFailure = true
+        val message = ERROR_LINE.matchEntire(trimmed)?.groupValues?.get(1) ?: return
         if (message.startsWith("code ", ignoreCase = true)) {
             val code = message.substring(5).trim()
             if (code.matches(Regex("[A-Za-z0-9_.-]{1,40}"))) {
                 lastErrorCode = code
             }
+        }
+        if (message.startsWith("errno ", ignoreCase = true)) {
+            val errno = message.substring(6).trim()
+            if (errno.matches(Regex("[A-Za-z0-9_.-]{1,40}"))) {
+                if (lastErrorTag == null) lastErrorTag = "errno $errno"
+                if (errno in NETWORK_ERRNOS) networkFailure = true
+            }
+        }
+        if (message.startsWith("syscall ", ignoreCase = true) && lastErrorTag == null) {
+            val syscall = message.substring(8).trim()
+            if (syscall.matches(Regex("[A-Za-z0-9_.-]{1,32}"))) {
+                lastErrorTag = "syscall $syscall"
+            }
+        }
+        if (message.contains("ENOSPC", ignoreCase = true) || message.contains("no space left", ignoreCase = true)) {
+            lastErrorCode = "ENOSPC"
+        } else if (message.contains("EACCES", ignoreCase = true) || message.contains("EPERM", ignoreCase = true)) {
+            if (lastErrorCode == null) lastErrorCode = if (message.contains("EPERM", ignoreCase = true)) "EPERM" else "EACCES"
+        } else if (message.contains("TAR_BAD_ARCHIVE", ignoreCase = true) || message.contains("Z_DATA_ERROR", ignoreCase = true)) {
+            if (lastErrorCode == null) lastErrorCode = "TAR_CORRUPT"
+        } else if (message.contains("node-gyp", ignoreCase = true) || message.contains("gyp ERR!", ignoreCase = true)) {
+            if (lastErrorTag == null) lastErrorTag = "native-build"
+        } else if (message.contains("socket hang up", ignoreCase = true) || message.contains("network timeout", ignoreCase = true)) {
+            networkFailure = true
+            if (lastErrorTag == null) lastErrorTag = "network-timeout"
         }
         if (message.equals("code EUSAGE", ignoreCase = true)) usageError = true
         if (message.startsWith("`npm ci` can only install packages when your package.json") &&
@@ -287,6 +317,7 @@ internal class NpmFailure {
 
     companion object {
         private val ERROR_LINE = Regex("^npm (?:error|ERR!) (.*)$", RegexOption.IGNORE_CASE)
+        private val NETWORK_ERRNOS = setOf("ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EPIPE")
     }
 }
 

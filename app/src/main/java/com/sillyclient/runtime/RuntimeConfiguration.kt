@@ -665,7 +665,9 @@ class RuntimeConfiguration(
                     .join(' ');
                   return 'const _g = globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__.isomorphicGit; ' + isoNamedExports + ' export default _g;';
                 };
-                if (typeof Module.registerHooks === 'function') {
+                const hookMode = String(process.env.SILLYCLIENT_GIT_BRIDGE_HOOKS || 'async').toLowerCase();
+                const preferSyncHooks = hookMode === 'sync' && typeof Module.registerHooks === 'function';
+                if (preferSyncHooks || (typeof Module.register !== 'function' && typeof Module.registerHooks === 'function')) {
                   Module.registerHooks({
                     resolve(specifier, context, nextResolve) {
                       if (specifier === 'simple-git' || specifier === 'simple-git/promise') return { url: 'sillyclient://simple-git-bridge.mjs', shortCircuit: true };
@@ -716,7 +718,7 @@ class RuntimeConfiguration(
                     '    };',
                     '  }',
                     '  if (url === ISO_FALLBACK_URL) {',
-                    '    const iso = createRequire(import.meta.url)(ISO_GIT_PATH);',
+                    '    const iso = createRequire(ISO_GIT_PATH)(ISO_GIT_PATH);',
                     '    const isoNamed = Object.keys(iso).filter(k => /^[a-zA-Z_${'$'}][a-zA-Z0-9_${'$'}]*${'$'}/.test(k) && k !== \x22default\x22).map(k => \x22export const \x22 + k + \x22 = _g[\x22 + JSON.stringify(k) + \x22];\x22).join(\x22 \x22);',
                     '    return { format: \x22module\x22, source: \x22const _g = globalThis.__SILLYCLIENT_GIT_BRIDGE_EXPORTS__.isomorphicGit; \x22 + isoNamed + \x22 export default _g;\x22, shortCircuit: true };',
                     '  }',
